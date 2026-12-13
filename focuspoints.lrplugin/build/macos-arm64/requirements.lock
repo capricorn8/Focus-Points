@@ -1,0 +1,12 @@
+# macOS ARM64 build environment for FocusMaskResize.py
+# Build interpreter: CPython 3.12.10 (arm64)
+# Install this complete pinned dependency set with --no-deps.
+pip==26.0.1
+altgraph==0.17.5
+macholib==1.16.3
+numpy==2.4.4
+opencv-python-headless==4.13.0.92
+packaging==25.0
+pyinstaller==6.17.0
+pyinstaller-hooks-contrib==2025.11
+setuptools==80.9.0

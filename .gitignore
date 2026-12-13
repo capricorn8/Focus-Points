@@ -3,4 +3,6 @@
 *.bat
 *.bak
 docqa.*
-Release Notes.mdfocuspoints.lrplugin/bin/FocusMaskProcessor/windows-x86_64/
+Release Notes.md
+# Generated standalone processor distributions
+focuspoints.lrplugin/bin/FocusMaskProcessor/
