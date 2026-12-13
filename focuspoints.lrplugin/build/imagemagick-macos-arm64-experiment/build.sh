@@ -1,0 +1,288 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Experimental, isolated source build for the Focus-Points macOS ARM64
+# ImageMagick distribution. This script does not touch the plugin's bin/ tree.
+# Run on an Apple Silicon macOS 15 GitHub-hosted runner.
+
+readonly IM_VERSION="7.1.2-37"
+readonly IM_SHA256="cca061f7a353652c837f5d47c7aef95b33b41aa3583073a04e24620bba9cfe7f"
+readonly JPEG_TURBO_VERSION="3.1.3"
+readonly JPEG_TURBO_SHA256="075920b826834ac4ddf97661cc73491047855859affd671d52079c6867c1c6c0"
+readonly MIN_MACOS_VERSION="${MACOSX_DEPLOYMENT_TARGET:-14.0}"
+
+script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+output_dir="${OUTPUT_DIR:-$script_dir/dist/macos-arm64}"
+runner_temp="${RUNNER_TEMP:-${TMPDIR:-/tmp}}"
+work_dir="$(mktemp -d "$runner_temp/focuspoints-imagemagick-XXXXXX")"
+build_dir="$work_dir/build area with spaces"
+stage_dir="$work_dir/stage area with spaces"
+
+cleanup() {
+  rm -rf "$work_dir"
+}
+trap cleanup EXIT
+
+fail() {
+  printf 'ERROR: %s\n' "$*" >&2
+  exit 1
+}
+
+require_command() {
+  command -v "$1" >/dev/null 2>&1 || fail "Required build command is missing: $1"
+}
+
+for command_name in curl tar shasum clang clang++ make cmake otool lipo sw_vers awk grep find cp mkdir mv du sysctl; do
+  require_command "$command_name"
+done
+
+[[ "$(uname -s)" == "Darwin" ]] || fail "This build must run on macOS."
+[[ "$(uname -m)" == "arm64" ]] || fail "This build supports Apple Silicon ARM64 only."
+
+macos_version="$(sw_vers -productVersion)"
+macos_major="${macos_version%%.*}"
+(( macos_major >= 15 )) || fail "Build requires a macOS 15 or later runner; found $macos_version."
+
+mkdir -p "$build_dir" "$stage_dir" "$(dirname "$output_dir")"
+output_dir="$(cd "$(dirname "$output_dir")" && pwd -P)/$(basename "$output_dir")"
+
+im_archive="$work_dir/ImageMagick-$IM_VERSION.tar.xz"
+jpeg_archive="$work_dir/libjpeg-turbo-$JPEG_TURBO_VERSION.tar.gz"
+curl --fail --location --retry 3 \
+  "https://download.imagemagick.org/archive/releases/ImageMagick-$IM_VERSION.tar.xz" \
+  --output "$im_archive"
+curl --fail --location --retry 3 \
+  "https://github.com/libjpeg-turbo/libjpeg-turbo/releases/download/$JPEG_TURBO_VERSION/libjpeg-turbo-$JPEG_TURBO_VERSION.tar.gz" \
+  --output "$jpeg_archive"
+
+actual_im_sha256="$(shasum -a 256 "$im_archive" | awk '{ print $1 }')"
+[[ "$actual_im_sha256" == "$IM_SHA256" ]] || fail "ImageMagick source archive SHA-256 did not match the pinned value."
+actual_jpeg_sha256="$(shasum -a 256 "$jpeg_archive" | awk '{ print $1 }')"
+[[ "$actual_jpeg_sha256" == "$JPEG_TURBO_SHA256" ]] || fail "libjpeg-turbo source archive SHA-256 did not match the pinned value."
+
+im_source="$build_dir/ImageMagick-$IM_VERSION"
+jpeg_source="$build_dir/libjpeg-turbo-$JPEG_TURBO_VERSION"
+mkdir -p "$im_source" "$jpeg_source"
+tar -xJf "$im_archive" --strip-components=1 -C "$im_source"
+tar -xzf "$jpeg_archive" --strip-components=1 -C "$jpeg_source"
+
+# Build JPEG support as a static library. With SIMD disabled, the build has no
+# NASM dependency; no libjpeg dylib is staged or required at runtime.
+jpeg_prefix="$build_dir/jpeg-static"
+cmake -S "$jpeg_source" -B "$build_dir/jpeg-build" \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_INSTALL_PREFIX="$jpeg_prefix" \
+  -DCMAKE_OSX_ARCHITECTURES=arm64 \
+  -DCMAKE_OSX_DEPLOYMENT_TARGET="$MIN_MACOS_VERSION" \
+  -DENABLE_SHARED=FALSE \
+  -DENABLE_STATIC=TRUE \
+  -DWITH_SIMD=FALSE \
+  -DWITH_TURBOJPEG=FALSE
+cmake --build "$build_dir/jpeg-build" --parallel
+cmake --install "$build_dir/jpeg-build"
+[[ -f "$jpeg_prefix/lib/libjpeg.a" ]] || fail "Static libjpeg archive was not produced."
+
+install_prefix="$build_dir/imagemagick-install"
+export CC=clang
+export CXX=clang++
+export MACOSX_DEPLOYMENT_TARGET="$MIN_MACOS_VERSION"
+export CFLAGS="-O2 -arch arm64 -mmacosx-version-min=$MIN_MACOS_VERSION"
+export CXXFLAGS="-O2 -arch arm64 -mmacosx-version-min=$MIN_MACOS_VERSION"
+export CPPFLAGS="-I$jpeg_prefix/include -arch arm64 -mmacosx-version-min=$MIN_MACOS_VERSION"
+export LDFLAGS="-L$jpeg_prefix/lib -arch arm64 -mmacosx-version-min=$MIN_MACOS_VERSION"
+export PKG_CONFIG_PATH="$jpeg_prefix/lib/pkgconfig"
+export PKG_CONFIG_LIBDIR="$jpeg_prefix/lib/pkgconfig:/usr/lib/pkgconfig"
+configure_log="$build_dir/configure.log"
+
+(
+  cd -- "$im_source"
+  ./configure \
+    --prefix="$install_prefix" \
+    --disable-installed \
+    --disable-openmp \
+    --disable-shared \
+    --enable-static \
+    --disable-hdri \
+    --with-quantum-depth=16 \
+    --with-jpeg=yes \
+    --without-modules \
+    --without-perl \
+    --without-magick-plus-plus \
+    --without-autotrace \
+    --without-bzlib \
+    --without-djvu \
+    --without-dmr \
+    --without-dps \
+    --without-fftw \
+    --without-flif \
+    --without-fontconfig \
+    --without-fpx \
+    --without-freetype \
+    --without-gslib \
+    --without-gvc \
+    --without-heic \
+    --without-jbig \
+    --without-jp2 \
+    --without-jxl \
+    --without-lcms \
+    --without-lqr \
+    --without-ltdl \
+    --without-lzma \
+    --without-openexr \
+    --without-openjp2 \
+    --without-pango \
+    --without-png \
+    --without-raqm \
+    --without-raw \
+    --without-rsvg \
+    --without-tiff \
+    --without-webp \
+    --without-wmf \
+    --without-x \
+    --without-zip \
+    --without-zstd \
+    --disable-dependency-tracking 2>&1 | tee "$configure_log"
+)
+
+# Validate the configure summary before spending time compiling. These rows
+# are emitted by ImageMagick 7.1.2-37's configure script.
+validate_configure_row() {
+  local row_first="$1"
+  local row_second="$2"
+  local expected_option="$3"
+  local expected_result="$4"
+
+  awk -v row_first="$row_first" -v row_second="$row_second" \
+      -v expected_option="$expected_option" \
+      -v expected_result="$expected_result" '
+    $1 == row_first && (row_second == "" || $2 == row_second) {
+      for (i=1; i<=NF; i++) if ($i == expected_option) option_found=1
+      if (option_found && $NF == expected_result) found=1
+    }
+    END { exit !found }
+  ' "$configure_log" || fail "ImageMagick configure did not confirm $row_first $row_second: $expected_option ($expected_result)."
+}
+
+validate_configure_row "Shared" "libraries" "--enable-shared=no" "no"
+validate_configure_row "Static" "libraries" "--enable-static=yes" "yes"
+validate_configure_row "Module" "support" "--with-modules=no" "no"
+validate_configure_row "Quantum" "depth" "--with-quantum-depth=16" "16"
+validate_configure_row "JPEG" "v1" "--with-jpeg=yes" "yes"
+validate_configure_row "OpenMP" "" "--enable-openmp=no" "no"
+
+(
+  cd -- "$im_source"
+  make --jobs="$(sysctl -n hw.ncpu)"
+  make install
+)
+
+# Keep only the relocatable runtime tree and required notices/resources.
+rm -rf "$stage_dir/distribution"
+mkdir -p "$stage_dir/distribution"
+distribution="$stage_dir/distribution"
+[[ -x "$install_prefix/bin/magick" ]] || fail "ImageMagick executable was not installed."
+[[ -d "$install_prefix/etc/ImageMagick-7" ]] || fail "ImageMagick configuration directory is missing."
+[[ -d "$install_prefix/share/ImageMagick-7" ]] || fail "ImageMagick share directory is missing."
+mkdir -p "$distribution/bin"
+cp -p "$install_prefix/bin/magick" "$distribution/bin/magick"
+cp -R "$install_prefix/etc/ImageMagick-7" "$distribution/etc-ImageMagick-7"
+cp -R "$install_prefix/share/ImageMagick-7" "$distribution/share-ImageMagick-7"
+cp "$im_source/LICENSE" "$distribution/LICENSE-ImageMagick"
+if [[ -f "$jpeg_source/LICENSE.md" ]]; then
+  cp "$jpeg_source/LICENSE.md" "$distribution/LICENSE-libjpeg-turbo.md"
+elif [[ -f "$jpeg_source/LICENSE" ]]; then
+  cp "$jpeg_source/LICENSE" "$distribution/LICENSE-libjpeg-turbo"
+else
+  fail "Could not find the libjpeg-turbo license file."
+fi
+find "$install_prefix" -name sRGB.icc -type f -exec cp {} "$distribution/sRGB.icc" \;
+
+# Put configuration/resource folders in the standard relative layout expected
+# by an --disable-installed ImageMagick build.
+mkdir -p "$distribution/etc" "$distribution/share"
+mv "$distribution/etc-ImageMagick-7" "$distribution/etc/ImageMagick-7"
+mv "$distribution/share-ImageMagick-7" "$distribution/share/ImageMagick-7"
+[[ -f "$distribution/etc/ImageMagick-7/policy.xml" ]] || fail "policy.xml missing from staged distribution."
+[[ -f "$distribution/etc/ImageMagick-7/configure.xml" ]] || fail "configure.xml missing from staged distribution."
+[[ -f "$distribution/etc/ImageMagick-7/colors.xml" ]] || fail "colors.xml missing from staged distribution."
+
+run_smoke_tests() {
+  local root="$1"
+  local test_dir="$2/test data with spaces"
+  local magick="$root/bin/magick"
+  local source_image="$test_dir/input photo.jpg"
+  local output_image="$test_dir/drawn resized output.jpg"
+  local script_file="$test_dir/plugin drawing commands.mgk"
+
+  mkdir -p "$test_dir"
+  local version_output
+  version_output="$("$magick" -version)"
+  printf '%s\n' "$version_output"
+  grep -q 'Q16' <<<"$version_output" || fail "ImageMagick is not reporting Q16."
+  if grep -qi 'OpenMP' <<<"$version_output"; then
+    fail "ImageMagick unexpectedly reports OpenMP support."
+  fi
+
+  "$magick" -size 1200x800 xc:white \
+    -fill '#245070' -draw 'rectangle 40,40 1160,760' \
+    -quality 88 "$source_image"
+  [[ -s "$source_image" ]] || fail "Could not create test JPEG at a path containing spaces."
+
+  cat > "$script_file" <<EOF
+-read "$source_image"
+-resize 600x600
+-fill none
+-stroke red -fill red -draw "circle 100,100 103,100" -fill none
+-strokewidth 2 -stroke yellow -draw "roundRectangle 160,80 320,220 1,1"
+-strokewidth 2 -stroke blue -draw "polyline 450,80 420,85 415,125 445,120 450,80"
+-quality 85
+-write "$output_image"
+EOF
+  "$magick" -script "$script_file"
+  [[ -s "$output_image" ]] || fail "ImageMagick did not write the drawn JPEG output."
+  local dimensions
+  dimensions="$("$magick" identify -format '%wx%h' "$output_image")"
+  [[ "$dimensions" == "600x400" ]] || fail "Expected 600x400 aspect-preserving resize; got $dimensions."
+
+  "$magick" -list format | awk '$1 ~ /^JPEG[*]?$/ && $3 ~ /^rw-/ { found=1 } END { exit !found }' \
+    || fail "JPEG read/write format support is missing."
+  printf 'JPEG read/write, vector drawing, path-with-spaces and resize test passed (%s).\n' "$dimensions"
+}
+
+run_smoke_tests "$distribution" "$stage_dir/original test run"
+
+architecture_info="$(lipo -info "$distribution/bin/magick")"
+printf '%s\n' "$architecture_info"
+grep -q 'arm64' <<<"$architecture_info" || fail "Staged binary is not ARM64."
+if grep -q 'x86_64' <<<"$architecture_info"; then
+  fail "Staged binary is not ARM64-only."
+fi
+
+deployment_info="$(otool -l "$distribution/bin/magick")"
+deployment_target="$(awk '/LC_BUILD_VERSION/ { found=1; next } found && /minos/ { print $2; exit }' <<<"$deployment_info")"
+[[ -n "$deployment_target" ]] || fail "Could not read the Mach-O deployment target."
+printf 'Mach-O minimum macOS version: %s\n' "$deployment_target"
+[[ "$deployment_target" == "$MIN_MACOS_VERSION" ]] \
+  || fail "Expected deployment target $MIN_MACOS_VERSION; got $deployment_target."
+
+linked_libraries="$(otool -L "$distribution/bin/magick")"
+printf '%s\n' "$linked_libraries"
+unexpected_libraries="$(awk 'NR > 1 && $1 !~ /^\/System\/Library\// && $1 !~ /^\/usr\/lib\//' <<<"$linked_libraries")"
+[[ -z "$unexpected_libraries" ]] || fail "Found a non-system runtime library dependency."
+
+# Relocate the staged tree into another path containing spaces and rerun the
+# actual processing test to catch hard-coded build/install paths.
+relocated="$stage_dir/relocated plugin installation/ImageMagick"
+mkdir -p "$(dirname "$relocated")"
+cp -R "$distribution" "$relocated"
+run_smoke_tests "$relocated" "$stage_dir/relocated test run"
+
+if [[ -e "$output_dir" ]]; then
+  fail "Output directory already exists; choose a fresh OUTPUT_DIR: $output_dir"
+fi
+mkdir -p "$(dirname "$output_dir")"
+cp -R "$distribution" "$output_dir"
+printf 'Experimental distribution staged at: %s\n' "$output_dir"
+du -sh "$output_dir"
+du -h "$output_dir/bin/magick"
+find "$output_dir" -type f -print | sort
