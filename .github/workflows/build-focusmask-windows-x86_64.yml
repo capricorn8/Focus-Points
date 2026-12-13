@@ -1,0 +1,53 @@
+name: Build on Windows x86-64
+
+on:
+  push:
+    branches:
+      - v4_mask
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows-x86_64:
+    name: Build on Windows 2022 x86-64
+    runs-on: windows-2022
+    timeout-minutes: 60
+    steps:
+      - name: Check out v4_mask
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up CPython 3.12.10 x64
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12.10"
+          architecture: x64
+
+      - name: Build the onedir processor
+        shell: pwsh
+        run: |
+          $python = (Get-Command python -ErrorAction Stop).Source
+          & ".\focuspoints.lrplugin\build\windows-x86_64\build.ps1" -PythonExe $python
+
+      - name: Run packaged marker self-test
+        shell: pwsh
+        run: |
+          $processor = Join-Path $PWD "focuspoints.lrplugin\bin\FocusMaskProcessor\windows-x86_64\FocusMaskProcessor.exe"
+          $testOutput = Join-Path $env:RUNNER_TEMP "focusmask-marker-self-test"
+          & $processor test-markers $testOutput
+          if ($LASTEXITCODE -ne 0) {
+            throw "FocusMaskProcessor test-markers failed with exit code $LASTEXITCODE."
+          }
+          $expectedComposite = Join-Path $testOutput "markers-solid-rectangles-800x600.png"
+          if (-not (Test-Path -LiteralPath $expectedComposite -PathType Leaf)) {
+            throw "Marker self-test did not create its expected composite: $expectedComposite"
+          }
+
+      - name: Upload Windows x86-64 package
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: FocusMaskProcessor-windows-x86_64-windows2022
+          path: focuspoints.lrplugin/bin/FocusMaskProcessor/windows-x86_64/
+          if-no-files-found: error
+          retention-days: 30
