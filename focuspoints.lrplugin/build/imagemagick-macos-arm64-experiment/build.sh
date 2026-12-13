@@ -205,7 +205,7 @@ mkdir -p "$distribution/bin"
 cp -p "$install_prefix/bin/magick" "$distribution/bin/magick"
 cp -R "$install_prefix/etc/ImageMagick-7" "$distribution/etc-ImageMagick-7"
 cp -R "$install_prefix/share/ImageMagick-7" "$distribution/share-ImageMagick-7"
-cp "$im_source/LICENSE" "$distribution/LICENSE-ImageMagick"
+cp "$im_source/LICENSE.md" "$distribution/LICENSE-ImageMagick"
 if [[ -f "$jpeg_source/LICENSE.md" ]]; then
   cp "$jpeg_source/LICENSE.md" "$distribution/LICENSE-libjpeg-turbo.md"
 elif [[ -f "$jpeg_source/LICENSE" ]]; then
