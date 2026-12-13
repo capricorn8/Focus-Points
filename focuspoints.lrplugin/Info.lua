@@ -61,14 +61,14 @@ return {
   },
 
   VERSION = {
-      major      = 3,
-      minor      = 6,
+      major      = 4,
+      minor      = 0,
       revision   = 0,
-      build      = 1000,
-      display    = "3.6",
+      build      = 9500,
+      display    = "4 PRE Mask",
       -- custom additions:
-      channel    = "release",
-      branch     = "master",
+      channel    = "prerelease",
+      branch     = "v4",
       rawBaseUrl = "https://raw.githubusercontent.com/focuspointslrc/Focus-Points/",
   },
 

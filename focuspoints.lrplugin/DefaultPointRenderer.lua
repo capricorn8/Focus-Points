@@ -28,6 +28,7 @@ local DefaultPointRenderer = {}
 -- Imported LR SDK namespaces
 local LrApplication    = import  'LrApplication'
 local LrPrefs          = import  'LrPrefs'
+local LrPathUtils      = import  'LrPathUtils'
 local LrTasks          = import  'LrTasks'
 local LrView           = import  'LrView'
 
@@ -266,7 +267,28 @@ end
   - template: template discribing the focus-point(s). See DefaultDelegates.lua
   - useSmallIcons
 ------------------------------------------------------------------------------]]
-function prepareRendering(photo, photoDisplayWidth, photoDisplayHeight, metadata)
+function prepareRendering(photo, photoDisplayWidth, photoDisplayHeight, metadata,
+    statusTable, includeExcludedMarkers)
+
+  local status = statusTable or FocusInfo
+  if statusTable then
+    -- Keep geometry-only callers isolated from FocusInfo's dialog-wide state.
+    status.missingMetadata = false
+    status.cameraMakerSupported = false
+    status.cameraModelSupported = false
+    status.makerNotesFound = false
+    status.manualFocusUsed = false
+    status.focusPointsInFocus = false
+    status.focusPointsSelected = false
+    status.focusPointsInvisible = false
+    status.focusPointsMisaligned = false
+    status.subjectOrFaceDetected = false
+    status.severeErrorEncountered = false
+    status.cropMode = false
+  else
+    -- Preserve the existing viewer behavior and default status target.
+    FocusInfo.initialize()
+  end
 
   local originalWidth, originalHeight,cropWidth, cropHeight = DefaultPointRenderer.getNormalizedDimensions(photo, metadata)
   local userRotation, userMirroring = getUserRotationAndMirroring(photo, metadata)
@@ -331,49 +353,73 @@ function prepareRendering(photo, photoDisplayWidth, photoDisplayHeight, metadata
    Table format: { focusPointType, x, y, width, height }
   --]]
 
-  FocusInfo.initialize()
-
-  FocusInfo.missingMetadata = DefaultDelegates.cameraMake  == "unknown" and
+  status.missingMetadata = DefaultDelegates.cameraMake  == "unknown" and
                               DefaultDelegates.cameraModel == "unknown"
 
-  if FocusInfo.missingMetadata then
+  if status.missingMetadata then
     -- the image file is probably an export w/o any metadata
     Log.logError("DefaultPointRenderer", "Image file does not contain camera specific metadata")
     return nil
   end
 
-  FocusInfo.cameraMakerSupported = DefaultPointRenderer.funcGetAfPoints ~= nil
-  if not FocusInfo.cameraMakerSupported then
+  status.cameraMakerSupported = DefaultPointRenderer.funcGetAfPoints ~= nil
+  if not status.cameraMakerSupported then
     Log.logError("DefaultPointRenderer", "Camera maker is not supported")
     return nil
   end
 
-  FocusInfo.cameraModelSupported = DefaultPointRenderer.funcModelSupported(DefaultDelegates.cameraModel)
-  if not FocusInfo.cameraModelSupported then
+  status.cameraModelSupported = DefaultPointRenderer.funcModelSupported(DefaultDelegates.cameraModel)
+  if not status.cameraModelSupported then
     Log.logError("DefaultPointRenderer", "Camera model is not supported")
     return nil
   end
 
-  FocusInfo.makerNotesFound = DefaultPointRenderer.funcMakerNotesFound(photo, metadata)
-  if not FocusInfo.makerNotesFound then
+  status.makerNotesFound = DefaultPointRenderer.funcMakerNotesFound(photo, metadata)
+  if not status.makerNotesFound then
     Log.logError("DefaultPointRenderer",
      "Makernotes section with AF information not found")
     Log.logWarn("DefaultPointRenderer", FocusInfo.msgImageFileNotOoc)
     return nil
   end
 
-  FocusInfo.manualFocusUsed = DefaultPointRenderer.funcManualFocusUsed(photo, metadata)
+  status.manualFocusUsed = DefaultPointRenderer.funcManualFocusUsed(photo, metadata)
 
   local pointsTable
   if DefaultPointRenderer.funcGetAfPoints then
-    pointsTable = DefaultPointRenderer.funcGetAfPoints(photo, metadata)
+    if statusTable then
+      -- Existing camera delegates report a few decoding flags through the
+      -- FocusInfo singleton. Isolate that legacy side channel around the call.
+      local statusKeys = {
+        "missingMetadata", "cameraMakerSupported", "cameraModelSupported",
+        "makerNotesFound", "manualFocusUsed", "focusPointsInFocus",
+        "focusPointsSelected", "focusPointsInvisible", "focusPointsMisaligned",
+        "subjectOrFaceDetected", "severeErrorEncountered", "cropMode",
+      }
+      local savedStatus = {}
+      for _, key in ipairs(statusKeys) do savedStatus[key] = FocusInfo[key] end
+      FocusInfo.initialize()
+      for _, key in ipairs(statusKeys) do
+        FocusInfo[key] = status[key]
+      end
+      local ok, result = LrTasks.pcall(
+        DefaultPointRenderer.funcGetAfPoints, photo, metadata)
+      for _, key in ipairs(statusKeys) do
+        status[key] = FocusInfo[key]
+        FocusInfo[key] = savedStatus[key]
+      end
+      if not ok then error(result) end
+      pointsTable = result
+    else
+      -- The viewer keeps the established delegate call and FocusInfo behavior.
+      pointsTable = DefaultPointRenderer.funcGetAfPoints(photo, metadata)
+    end
     if not pointsTable then
       Log.logWarn("DefaultPointRenderer", "GetAfPoints: Nothing found to be visualized")
       return nil
     end
   else
     Log.logError("DefaultPointRenderer", "Internal error: no delegate assigned")
-    FocusInfo.severeErrorEncountered = true
+    status.severeErrorEncountered = true
     return nil
   end
 
@@ -386,7 +432,7 @@ function prepareRendering(photo, photoDisplayWidth, photoDisplayHeight, metadata
 
   if pointsTable then
     local pointsToRender = pointsTable.points
-    if prefs.inactiveAfPointColor == "invisible" then
+    if prefs.inactiveAfPointColor == "invisible" and not includeExcludedMarkers then
       pointsToRender = {}
       for _, point in pairs(pointsTable.points) do
         if point.pointType ~= DefaultDelegates.POINTTYPE_AF_INACTIVE then
@@ -402,7 +448,7 @@ function prepareRendering(photo, photoDisplayWidth, photoDisplayHeight, metadata
           "DefaultPointRenderer", "Point template '" .. point.pointType .. "'' could not be found")
         Log.logError(
          "DefaultPointRenderer", "Internal error:\nUnexpected point type " .. point.pointType)
-        FocusInfo.severeErrorEncountered = true
+        status.severeErrorEncountered = true
         return nil
       end
 
@@ -459,13 +505,25 @@ function prepareRendering(photo, photoDisplayWidth, photoDisplayHeight, metadata
         bl  = { x = blX, y = blY },
         br  = { x = brX, y = brY },
       }
-      table.insert(fpTable, { points = points, rotation = cropRotation + userRotation, userMirroring= userMirroring, template = template, useSmallIcons = useSmallIcons})
+      table.insert(fpTable, {
+        pointType = point.pointType,
+        includedByVisibility = not (includeExcludedMarkers
+          and prefs.inactiveAfPointColor == "invisible"
+          and point.pointType == DefaultDelegates.POINTTYPE_AF_INACTIVE),
+        sourceWidth = point.width,
+        sourceHeight = point.height,
+        points = points,
+        rotation = cropRotation + userRotation,
+        userMirroring = userMirroring,
+        template = template,
+        useSmallIcons = useSmallIcons,
+      })
 
       -- Detect focus frames that extend beyond the visible image area
       if point.pointType:find("^af_focus") then
         -- only perform this check for focus points
-        FocusInfo.focusPointsInvisible =
-        FocusInfo.focusPointsInvisible or
+        status.focusPointsInvisible =
+        status.focusPointsInvisible or
           tlX<0 or blX<0 or tlY<0 or trY<0 or
           trX>photoDisplayWidth or brX >photoDisplayWidth or
           blY>photoDisplayHeight or brY>photoDisplayHeight
@@ -476,11 +534,263 @@ function prepareRendering(photo, photoDisplayWidth, photoDisplayHeight, metadata
     end
 
     -- If the photo been transformed this will trigger a warning that focus points may be misaligned
-    FocusInfo.focusPointsMisaligned = Straighten.hasTransformSettings(developSettings)
+    status.focusPointsMisaligned = Straighten.hasTransformSettings(developSettings)
 
   end
 
   return fpTable
+end
+
+--[[----------------------------------------------------------------------------
+  private string fileName, number assetRotation
+  resolvePointAsset(string template, number rotation, int mirroring,
+      int angleStep, string colorPreference)
+
+  Apply the exact color and rotation asset selection used by createPointView.
+------------------------------------------------------------------------------]]
+local function resolvePointAsset(iconFileTemplate, rotation,
+    horizontalMirroring, angleStep, colorPreference)
+  local fileRotationStr
+  if angleStep and angleStep ~= 0 then
+    local closestAngle = (angleStep * math.floor(0.5 + rotation / angleStep)) % 360
+    if horizontalMirroring == -1 then
+      fileRotationStr = (630 - closestAngle) % 360
+    else
+      fileRotationStr = closestAngle
+    end
+  end
+
+  local _, placeholderCount = string.gsub(iconFileTemplate, "%%s", "")
+  local iconColor = colorPreference and prefs[colorPreference]
+  local fileName
+  if placeholderCount == 2 then
+    fileName = string.format(iconFileTemplate, iconColor, fileRotationStr)
+  elseif string.find(iconFileTemplate, "center") then
+    fileName = string.format(iconFileTemplate, iconColor)
+  else
+    fileName = string.format(iconFileTemplate, fileRotationStr)
+  end
+
+  -- Center assets are rotationally symmetric and have no rotation in their
+  -- filename. Corner assets are pre-rotated to this selected angle.
+  local assetRotation = fileRotationStr
+  if string.find(iconFileTemplate, "center") then assetRotation = 0 end
+  return fileName, tonumber(assetRotation) or 0
+end
+
+--[[----------------------------------------------------------------------------
+  public table geometry, table status
+  getPreparedMarkerGeometry(table photo, int displayWidth, int displayHeight,
+      table metadata)
+
+  Run the existing camera-specific AF decoding and coordinate preparation,
+  without creating Lightroom views or invoking a platform renderer. Coordinates
+  are returned both in display pixels and normalized to the supplied viewport.
+  The caller must first select the camera delegate with
+  PointsRendererFactory.createRenderer(photo), as createPhotoView() does.
+------------------------------------------------------------------------------]]
+function DefaultPointRenderer.getPreparedMarkerGeometry(photo, displayWidth,
+    displayHeight, metadata)
+  if not photo then return nil, "A Lightroom photo object is required" end
+  if type(displayWidth) ~= "number" or displayWidth <= 0
+      or type(displayHeight) ~= "number" or displayHeight <= 0 then
+    return nil, "Positive display dimensions are required"
+  end
+  if type(metadata) ~= "table" then
+    return nil, "Photo metadata is required"
+  end
+
+  local status = {}
+  local prepared = prepareRendering(photo, displayWidth, displayHeight,
+    metadata, status, true)
+  local geometry = {
+    coordinateSpace = "display-viewport",
+    displayWidth = displayWidth,
+    displayHeight = displayHeight,
+    markerStyle = prefs.displayMode == FocusPointPrefs.displayModeDirect
+      and "corner-icons" or "solid-rectangles",
+    status = status,
+    inactivePointsVisible = prefs.inactiveAfPointColor ~= "invisible",
+    markers = {},
+  }
+  if not prepared then return geometry end
+
+  local function normalizedPoint(point)
+    return {
+      x = point.x,
+      y = point.y,
+      u = point.x / displayWidth,
+      v = point.y / displayHeight,
+    }
+  end
+
+  local markerRgb = {
+    red = { r = 255, g = 0, b = 0 },
+    green = { r = 0, g = 255, b = 0 }, -- ImageMagick green1 used by MogrifyUtils
+    blue = { r = 0, g = 0, b = 255 },
+    yellow = { r = 255, g = 255, b = 0 },
+    white = { r = 255, g = 255, b = 255 },
+    grey = { r = 190, g = 190, b = 190 },
+    black = { r = 0, g = 0, b = 0 },
+    orange = { r = 255, g = 165, b = 0 },
+  }
+
+  local function markerColorName(colorPreference, centerTemplate, cornerTemplate)
+    local name = colorPreference and prefs[colorPreference]
+    if name and name ~= "invisible" then return name end
+    local template = cornerTemplate or centerTemplate
+    if not template then return nil end
+    return string.match(template.fileTemplate, "corner/([%a]+)/")
+      or string.match(template.fileTemplate, "center/([%a]+)/")
+  end
+
+  local function rectangleIntersectsViewport(points)
+    local minX = math.min(points.tl.x, points.tr.x, points.br.x, points.bl.x)
+    local maxX = math.max(points.tl.x, points.tr.x, points.br.x, points.bl.x)
+    local minY = math.min(points.tl.y, points.tr.y, points.br.y, points.bl.y)
+    local maxY = math.max(points.tl.y, points.tr.y, points.br.y, points.bl.y)
+    return maxX >= 0 and minX <= displayWidth
+      and maxY >= 0 and minY <= displayHeight
+  end
+
+  for _, marker in ipairs(prepared) do
+    local template = marker.template
+    local centerTemplate = template.center
+    local cornerTemplate = template.corner
+    if marker.useSmallIcons then
+      centerTemplate = template.center_small or centerTemplate
+      cornerTemplate = template.corner_small or cornerTemplate
+    end
+
+    local p = marker.points
+    local markerWidth = math.sqrt((p.tr.x - p.tl.x)^2 + (p.tr.y - p.tl.y)^2)
+    local markerHeight = math.sqrt((p.bl.x - p.tl.x)^2 + (p.bl.y - p.tl.y)^2)
+    local colorPreference = template.colorPreference
+    local markerIncluded = marker.includedByVisibility
+    local colorName = markerColorName(colorPreference, centerTemplate, cornerTemplate)
+    local colorRgb = colorName and markerRgb[colorName] or nil
+    local primitives = {}
+
+    local function addPrimitive(primitiveType, point, rotation, assetTemplate,
+        angleStep)
+      if not assetTemplate then return end
+      local insideViewport = point.x >= 0 and point.x <= displayWidth
+        and point.y >= 0 and point.y <= displayHeight
+      local included = markerIncluded and insideViewport
+      local exclusionReason
+      if not markerIncluded then
+        exclusionReason = "inactive-points-hidden"
+      elseif not insideViewport then
+        exclusionReason = "outside-viewport"
+      end
+      local relativeAssetPath, assetRotation = resolvePointAsset(
+        assetTemplate.fileTemplate, rotation, marker.userMirroring,
+        angleStep, colorPreference)
+      table.insert(primitives, {
+        type = primitiveType,
+        assetPath = LrPathUtils.child(_PLUGIN.path, relativeAssetPath),
+        relativeAssetPath = relativeAssetPath,
+        x = point.x,
+        y = point.y,
+        u = point.x / displayWidth,
+        v = point.y / displayHeight,
+        anchorX = assetTemplate.anchorX,
+        anchorY = assetTemplate.anchorY,
+        assetRotation = assetRotation,
+        alreadyRotated = true,
+        included = included,
+        visible = included,
+        exclusionReason = exclusionReason,
+      })
+    end
+
+    if markerIncluded then
+      if centerTemplate then
+        addPrimitive("center", p.center, marker.rotation, centerTemplate,
+          centerTemplate.angleStep)
+      end
+      if cornerTemplate then
+        addPrimitive("topLeft", p.tl, marker.rotation, cornerTemplate,
+          template.angleStep)
+        addPrimitive("topRight", p.tr, marker.rotation - 90, cornerTemplate,
+          template.angleStep)
+        addPrimitive("bottomRight", p.br, marker.rotation - 180,
+          cornerTemplate, template.angleStep)
+        addPrimitive("bottomLeft", p.bl, marker.rotation - 270,
+          cornerTemplate, template.angleStep)
+      end
+    end
+
+    local anyPrimitiveVisible = false
+    for _, primitive in ipairs(primitives) do
+      if primitive.visible then anyPrimitiveVisible = true end
+    end
+    local markerExclusionReason
+    if not markerIncluded then
+      markerExclusionReason = "inactive-points-hidden"
+    elseif not anyPrimitiveVisible then
+      markerExclusionReason = "outside-viewport"
+    end
+
+    local descriptors = {
+      markerType = marker.pointType,
+      templateId = marker.pointType,
+      shape = centerTemplate and cornerTemplate and "center-and-corners"
+        or (centerTemplate and "center" or (cornerTemplate and "corners" or "none")),
+      center = normalizedPoint(p.center),
+      corners = {
+        topLeft = normalizedPoint(p.tl),
+        topRight = normalizedPoint(p.tr),
+        bottomRight = normalizedPoint(p.br),
+        bottomLeft = normalizedPoint(p.bl),
+      },
+      width = markerWidth,
+      height = markerHeight,
+      normalizedWidth = markerWidth / displayWidth,
+      normalizedHeight = markerHeight / displayHeight,
+      sourceWidth = marker.sourceWidth,
+      sourceHeight = marker.sourceHeight,
+      rotation = marker.rotation,
+      mirroring = marker.userMirroring,
+      useSmallIcons = marker.useSmallIcons,
+      included = markerIncluded,
+      visible = anyPrimitiveVisible,
+      exclusionReason = markerExclusionReason,
+      colorPreference = colorPreference,
+      color = colorPreference and prefs[colorPreference] or nil,
+      rectangleColorRgb = colorRgb,
+      rectangleStrokeWidth = cornerTemplate
+        and (string.find(cornerTemplate.fileTemplate, "fat", 1, true) and 3 or 2)
+        or 2,
+      rectangleVisible = markerIncluded and cornerTemplate ~= nil
+        and rectangleIntersectsViewport(p),
+      centerVisible = markerIncluded and centerTemplate ~= nil
+        and p.center.x >= 0 and p.center.x <= displayWidth
+        and p.center.y >= 0 and p.center.y <= displayHeight,
+      centerRadius = 3,
+      primitives = primitives,
+    }
+
+    if centerTemplate then
+      descriptors.centerMarker = {
+        fileTemplate = centerTemplate.fileTemplate,
+        anchorX = centerTemplate.anchorX,
+        anchorY = centerTemplate.anchorY,
+        angleStep = centerTemplate.angleStep,
+      }
+    end
+    if cornerTemplate then
+      descriptors.cornerMarker = {
+        fileTemplate = cornerTemplate.fileTemplate,
+        anchorX = cornerTemplate.anchorX,
+        anchorY = cornerTemplate.anchorY,
+        angleStep = cornerTemplate.angleStep,
+      }
+    end
+    table.insert(geometry.markers, descriptors)
+  end
+
+  return geometry
 end
 
 --[[----------------------------------------------------------------------------
@@ -638,34 +948,8 @@ end
   Returns a f:picture() view
 ------------------------------------------------------------------------------]]
 function createPointView(x, y, rotation, horizontalMirroring, iconFileTemplate, anchorX, anchorY, angleStep, colorPreference)
-  local fileRotationStr
-
-  local function count_substring(text, sub)
-    local _, count = text:gsub(sub, "")
-    return count
-  end
-
-  if angleStep and angleStep ~= 0 then
-    local closestAngle = (angleStep * math.floor(0.5 + rotation / angleStep)) % 360
-    if horizontalMirroring == -1 then
-        fileRotationStr = (630 - closestAngle) % 360
-    else
-        fileRotationStr = closestAngle
-    end
-  end
-
-  local fileName
-  local iconColor = colorPreference and prefs[colorPreference]
-  if count_substring(iconFileTemplate, "%%s") == 2 then
-    -- two placeholders to be filled in
-    fileName = string.format(iconFileTemplate, iconColor, fileRotationStr)
-  elseif string.find(iconFileTemplate, "center") then
-    -- center dot, fill in the color placeholder
-    fileName = string.format(iconFileTemplate, iconColor)
-  else
-    -- icon filename contains only a rotation placeholder
-    fileName = string.format(iconFileTemplate, fileRotationStr)
-  end
+  local fileName = resolvePointAsset(iconFileTemplate, rotation,
+    horizontalMirroring, angleStep, colorPreference)
 
   Log.logDebug("createPointView", "fileName: " .. fileName)
 

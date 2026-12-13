@@ -1,0 +1,13 @@
+# Windows x86-64 build environment for FocusMaskResize.py
+# Build interpreter: CPython 3.12.10 (64-bit)
+# Install pip first, then install this complete pinned dependency set with --no-deps.
+pip==26.0.1
+altgraph==0.17.5
+numpy==2.4.4
+opencv-python-headless==4.13.0.92
+packaging==25.0
+pefile==2024.8.26
+pyinstaller==6.17.0
+pyinstaller-hooks-contrib==2025.11
+pywin32-ctypes==0.2.3
+setuptools==80.9.0

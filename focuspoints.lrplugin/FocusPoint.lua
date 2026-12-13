@@ -30,6 +30,7 @@ local LrApplicationView    -- import only for SDK 7.4 and later
 local LrBinding             = import  'LrBinding'
 local LrColor               = import  'LrColor'
 local LrDate                = import  'LrDate'
+local LrDevelopController   = import  'LrDevelopController'
 local LrDialogs             = import  'LrDialogs'
 local LrFunctionContext     = import  'LrFunctionContext'
 local LrHttp                = import  'LrHttp'
@@ -44,6 +45,7 @@ local ExifUtils             = require 'ExifUtils'
 local FocusInfo             = require 'FocusInfo'
 local FocusPointDialog      = require 'FocusPointDialog'
 local FocusPointPrefs       = require 'FocusPointPrefs'
+local FocusMask             = require 'FocusMask'
 local GlobalDefs            = require 'GlobalDefs'
 local KeyboardLayout        = require 'KeyboardLayout'
 local Log                   = require 'Log'
@@ -77,15 +79,94 @@ local function showFocusPoint()
     local userResponse
     local exitPlugin
     local startTimer, stopTimer
+    local exitDialog        -- per-iteration flag: end wait loop / close floating dialog
+    local pendingNewPhoto   -- target photo set from selectionChangeObserver (auto-refresh on photo change in Library)
+    local dialogIteration = 0  -- generation counter to ignore stale callbacks from previous iterations
+    local floatingDialogClose  -- function to programmatically close the current floating dialog (set by onShow)
     local clicked = false
     local straightenBusy = false
     local undoCrops = {}
     local undoTransforms = {}
     local prefs = LrPrefs.prefsForPlugin( nil )
 
+    local originalCropSignature, originalTransformSignature
+
+    local function getCropSignature(photo)
+      local settings = photo:getDevelopSettings()
+      return table.concat({
+        settings.CropLeft   or "",
+        settings.CropRight  or "",
+        settings.CropTop    or "",
+        settings.CropBottom or "",
+        settings.CropAngle  or "",
+      }, "|")
+    end
+
+    local function getTransformSignature(photo)
+      local settings = photo:getDevelopSettings()
+      return table.concat({
+        settings.PerspectiveUpright    or "",
+        settings.PerspectiveVertical   or "",
+        settings.PerspectiveHorizontal or "",
+        settings.PerspectiveRotate     or "",
+        settings.PerspectiveAspect     or "",
+        settings.PerspectiveScale      or "",
+        settings.PerspectiveX          or "",
+        settings.PerspectiveY          or "",
+      }, "|")
+    end
+
+    local function getSettingsSignature()
+      return table.concat({
+        tostring(prefs.screenScaling),
+        tostring(prefs.pluginWindowDisplay),
+        tostring(prefs.pluginWindowSize),
+        tostring(prefs.photoViewAspectRatio),
+        tostring(prefs.keyboardInput),
+        tostring(prefs.truncateLongText),
+        tostring(prefs.truncateLimit),
+        tostring(prefs.straightenControls),
+        tostring(prefs.taggingControls),
+        tostring(prefs.keyboardLayout),
+        tostring(prefs.displayMode),
+        tostring(prefs.focusBoxColor),
+        tostring(prefs.focusBoxSize),
+        tostring(prefs.selectedAfPointColor),
+        tostring(prefs.inactiveAfPointColor),
+        tostring(prefs.faceSubjectColor),
+        tostring(prefs.hideKofiControl),
+      }, "|")
+    end
+
+    local floatingDialog = (prefs.secondScreenMode == true)
+
+    local appName = GlobalDefs.appName
+    if floatingDialog then
+      appName = appName .. " " .. prefs.secondScreenBehavior
+    end
+
+    --[[----------------------------------------------------------------------------
+      Helper used by all callbacks (keyboard shortcuts, navigation buttons,
+      tagging-and-next, etc.) that previously closed the modal dialog via
+      LrDialogs.stopModalWithResult(...).
+      In the non-modal/floating dialog mode we set state variables that the wait
+      loop in the main flow checks AND call the close handle that was provided by
+      the onShow callback to actually dismiss the floating dialog window.
+      (Without calling the close handle the window would stay open and a new one
+      would be added on top with each iteration.)
+    ------------------------------------------------------------------------------]]
     local function closeDialog(view, response)
-      -- Central helper to close dialog; to be extended by handling of floating dialog for 'Second Screen' mode
-      LrDialogs.stopModalWithResult(view, response)
+      if floatingDialog then
+        userResponse = response
+        exitDialog = true
+        if floatingDialogClose then
+          local closeFn = floatingDialogClose
+          floatingDialogClose = nil
+          closeFn()
+        end
+      else
+        LrDialogs.stopModalWithResult(view, response)
+      end
     end
 
     local props = LrBinding.makePropertyTable(context)
@@ -155,10 +236,11 @@ local function showFocusPoint()
                 math.floor(100/FocusPointPrefs.getDisplayScaleFactor() + 0.5) .. "%")
       end
 
-      -- Application and plugin windows sizes
+      local display = FocusPointPrefs.getPluginWindowDisplay(prefs.pluginWindowDisplay)
       Log.logInfo("System", string.format(
-       "Application window size: %s x %s. Plugin window size: %sx",
-          GlobalDefs.appWidth, GlobalDefs.appHeight, prefs.pluginWindowSize))
+       "Display size: %s x %s. Plugin window size: %s (%sx)",
+          display.width,  display.height, FocusPointPrefs.getPluginWindowSize(), FocusPointPrefs.getPluginWindowScale()))
+
     end
 
     -- Get the active photo plus additionally selected photos
@@ -209,10 +291,14 @@ local function showFocusPoint()
           targetPhoto = catalog:getTargetPhoto()
         end
       end
-      if #selectedPhotos > 1 then
-        nextPhotoOfSelection()
-      elseif not LR5 then
+      if floatingDialog then
         nextPhotoOfFilmStrip()
+      else
+        if #selectedPhotos > 1 then
+          nextPhotoOfSelection()
+        elseif not LR5 then
+          nextPhotoOfFilmStrip()
+        end
       end
     end
 
@@ -234,10 +320,14 @@ local function showFocusPoint()
           targetPhoto = catalog:getTargetPhoto()
         end
       end
-      if #selectedPhotos > 1 then
-        previousPhotoOfSelection()
-      elseif not LR5 then
+      if floatingDialog then
         previousPhotoOfFilmStrip()
+      else
+        if #selectedPhotos > 1 then
+          previousPhotoOfSelection()
+        elseif not LR5 then
+          previousPhotoOfFilmStrip()
+        end
       end
     end
 
@@ -266,7 +356,9 @@ local function showFocusPoint()
     -- if launched in Develop module switch to Library to enforce that a preview of the image is available
     -- must switch to loupe view because only in this view previews will be rendered
     -- perform module switch as early as possible to give Library time to create a preview if none exists
-    if WIN_ENV and LrC then
+    if WIN_ENV and LrC
+    and prefs.displayMode == FocusPointPrefs.displayModePreview
+    and not prefs.secondScreenMode then
       LrApplicationView = import 'LrApplicationView'
       local moduleName = LrApplicationView.getCurrentModuleName()
       if moduleName == "develop" then
@@ -308,6 +400,17 @@ local function showFocusPoint()
           closeDialog(view, "refresh")
         end
       end)
+    end
+
+    -- Switch between display modes
+    local lastDisplayMode = prefs.displayMode
+
+    local function displayModeAction(view)
+      if prefs.displayMode == lastDisplayMode then
+        return
+      end
+      lastDisplayMode = prefs.displayMode
+      closeDialog(view, "refresh")
     end
 
     local function kbdShortcutInputField()
@@ -463,6 +566,22 @@ local function showFocusPoint()
               FocusPointPrefs.downsizePluginWindow()
               closeDialog(view,"refresh")
             end
+          -- Display mode Direct
+          elseif string.find(FocusPointPrefs.kbdShortcutsDirectMode, char, 1, true) then
+            prefs.displayMode = FocusPointPrefs.displayModeDirect
+            displayModeAction(view)
+          -- Display mode Preview
+          elseif string.find(FocusPointPrefs.kbdShortcutsPreviewImage, char, 1, true)
+          and WIN_ENV then  -- @TODO: remove platform condition once ImageMagick is working on Mac as well
+--        and MAC_ENV then  -- to test test MAC behaviour on WIN
+            prefs.displayMode = FocusPointPrefs.displayModePreview
+            displayModeAction(view)
+          -- Display mode Export
+          elseif string.find(FocusPointPrefs.kbdShortcutsExportImage, char, 1, true)
+          and WIN_ENV then -- @TODO: remove platform condition once ImageMagick is working on Mac as well
+--        and MAC_ENV then  -- to test test MAC behaviour on WIN
+            prefs.displayMode = FocusPointPrefs.displayModeExport
+            displayModeAction(view)
           -- Open user manual
           elseif string.find(FocusPointPrefs.kbdShortcutsUserManual, char, 1, true) then
             LrTasks.startAsyncTask(function() LrHttp.openUrlInBrowser(FocusPointPrefs.urlUserManual) end)
@@ -530,13 +649,25 @@ local function showFocusPoint()
       end
     end
 
-    local function checkFAQ()
+    local function whatsNewFAQ()
       local f = LrView.osFactory()
 
       return f:row {
         spacing = 0,
         f:static_text {
-          title = "Got a question? Check the FAQ " .. utfLinkSymbol,
+          title = "What's new? " .. utfLinkSymbol,
+          tooltip = "Open description of new features in V4",
+          text_color = LrColor(0, 0.25, 1),
+          immediate = true,
+          mouse_down = function()
+            LrTasks.startAsyncTask(function()
+              LrHttp.openUrlInBrowser(FocusPointPrefs.urlNewFeatures)
+            end)
+          end,
+        },
+        f:spacer { width = 16 },
+        f:static_text {
+          title = "Need help? " .. utfLinkSymbol,
           tooltip = "Open the FAQ - Frequently Asked Questions (H)",
           text_color = LrColor(0, 0.25, 1),
           immediate = true,
@@ -545,6 +676,68 @@ local function showFocusPoint()
               LrHttp.openUrlInBrowser(FocusPointPrefs.urlFAQ)
             end)
           end,
+        },
+      }
+    end
+
+    local function displayModeSelector()
+      local f = LrView.osFactory()
+      local bind = LrView.bind
+
+      return f:row {
+        -- display the input field and text label as explanation
+        spacing = 0,
+        f:static_text {
+          title = "Display mode:",
+          tooltip = "Select how Focus Point Viewer obtains and displays the photo.\n" ..
+                    "Each mode offers a different balance of speed, image quality, and reliability.",
+          font  = "<system/small>",
+        },
+
+        f:spacer { width = 8 },
+
+        f:radio_button {
+          title = "Direct",
+          tooltip = "Direct View (D)\n" ..
+                    "Displays the photo directly through Lightroom's Develop rendering engine.\n" ..
+                    "Reflects Lightroom edits in real time.",
+          font  = "<system/small>",
+          bind_to_object = prefs,
+          value = bind("displayMode"),
+          checked_value = FocusPointPrefs.displayModeDirect,
+          action = displayModeAction,
+        },
+
+        f:spacer { width = 8 },
+
+        f:radio_button {
+          title = "Preview",
+          tooltip = "Preview Image (V)\n" ..
+                    "Uses an existing preview from Lightroom's preview cache.\n" ..
+                    "Fast, but depends on preview availability and refresh timing.",
+          font  = "<system/small>",
+          bind_to_object = prefs,
+          value = bind("displayMode"),
+          checked_value = FocusPointPrefs.displayModePreview,
+          enabled = WIN_ENV,   -- @TODO: remove platform condition once ImageMagick is working on Mac as well
+--        enabled = MAC_ENV,   -- to test test MAC behaviour on WIN
+          action = displayModeAction
+        },
+
+        f:spacer { width = 8 },
+
+        f:radio_button {
+          title = "Export",
+          tooltip = "Export Image (E)\n" ..
+                    "Uses Lightroom's Export feature to create a JPEG image.\n" ..
+                    "Slower, but provides reliable and consistent results.",
+          font  = "<system/small>",
+          bind_to_object = prefs,
+          value = bind("displayMode"),
+          checked_value = FocusPointPrefs.displayModeExport,
+          enabled = WIN_ENV,   -- @TODO: remove platform condition once ImageMagick is working on Mac as well
+--        enabled = MAC_ENV,   -- to test test MAC behaviour on WIN
+          action = displayModeAction
         },
       }
     end
@@ -957,6 +1150,21 @@ local function showFocusPoint()
       }
     end
 
+    local function focusMaskControl()
+--    if floatingDialog then return LrView.kIgnoredView end
+      local f = LrView.osFactory()
+      return f:push_button {
+        title = "Focus Mask",
+        tooltip = "Open the Focus Mask dialog for this photo",
+        action = function()
+          local photo = targetPhoto
+          LrTasks.startAsyncTask(function()
+            FocusMask.showDialog(photo)
+          end)
+        end,
+      }
+    end
+
     local function kofiControl()
       local f = LrView.osFactory()
       if prefs.hideKofiControl then
@@ -1008,6 +1216,8 @@ local function showFocusPoint()
         f:spacer { width = 20 },
         straightenControl(),
         f:spacer { width = 20 },
+        focusMaskControl(),
+        f:spacer { width = 20 },
         kofiControl(),
         f:spacer { width = 20 },
         userManualControl(),
@@ -1038,9 +1248,9 @@ local function showFocusPoint()
       local controlPanel     = buildControlPanel()
 
       userResponse = LrDialogs.presentModalDialog {
-        title = GlobalDefs.appName .. " (Version " .. GlobalDefs.pluginDisplayVersion .. ")",
+        title = appName .. " (Version " .. GlobalDefs.pluginDisplayVersion .. ")",
         contents = FocusPointDialog.createDialog(
-                     photoView, infoView, kbdShortcutInput, checkFAQ()),
+                     photoView, infoView, kbdShortcutInput, whatsNewFAQ(), displayModeSelector()),
         accessoryView = controlPanel,
 --      save_frame = "FocusPointsModalDialogFrame",
 --      resizable  = true,
@@ -1050,14 +1260,236 @@ local function showFocusPoint()
       return userResponse
     end
 
+    local function runFloatingDialog()
+      -- Create static containers for use in dialog
+      local kbdShortcutInput = buildKbdShortcutInput()
+      local controlPanel     = buildControlPanel()
+
+      -- Reset per-iteration state for the floating dialog flow
+      userResponse        = nil
+      exitDialog          = false
+      pendingNewPhoto     = nil
+      floatingDialogClose = nil
+
+      -- Bump the generation counter so any stale callbacks from a previous
+      -- iteration's floating dialog become no-ops and don't corrupt the
+      -- state of the current iteration.
+      dialogIteration = dialogIteration + 1
+      local myIteration = dialogIteration
+
+      -- Helper that closes the currently shown floating dialog (if any).
+      -- The close handle is provided by Lightroom via the onShow callback.
+      local function dismissFloatingDialog()
+        if floatingDialogClose then
+          local closeFn = floatingDialogClose
+          floatingDialogClose = nil
+          closeFn()
+        end
+      end
+
+      local function dialogContents()
+        local f = LrView.osFactory()
+        local leftMargin   =  9
+        local rightMargin  =  3
+        local topMargin    =  8
+        local bottomMargin =  4
+
+        local floatingContents = f:column {
+            spacing = f:control_spacing(),
+
+            -- top margin
+            f:spacer { height = topMargin },
+
+            -- main dialog area
+            f:row {
+              spacing = f:control_spacing(),
+              -- left margin
+              f:spacer { width = leftMargin },
+              FocusPointDialog.createDialog(
+                photoView, infoView, kbdShortcutInput, whatsNewFAQ(), displayModeSelector()),
+              -- right margin
+              f:spacer { width = rightMargin },
+            },
+
+            -- spacing before controls
+            f:spacer { height = 0 },
+
+            -- bottom controls
+            f:row {
+                spacing = f:control_spacing(),
+                f:spacer { width = leftMargin },
+
+                controlPanel,
+
+                -- spacing before close button
+                f:spacer { height = 8 },
+
+                f:push_button {
+                    title = "    Close    ",
+                    action = function(button)
+                      closeDialog(button,"ok")
+                    end,
+                },
+
+                f:spacer { width = rightMargin },
+            },
+
+            -- bottom margin
+            f:spacer { height = bottomMargin },
+
+        }
+
+        return floatingContents
+      end
+
+      local function requestRefresh()
+        userResponse = "refresh"
+        exitDialog = true
+        dismissFloatingDialog()
+      end
+
+
+      LrTasks.startAsyncTask(function()
+
+        local previousCropSignature      = getCropSignature(targetPhoto)
+        local previousTransformSignature = getTransformSignature(targetPhoto)
+        local previousSettingsSignature  = getSettingsSignature()
+
+        while myIteration == dialogIteration do
+
+          -- Give Lightroom a chance to process pending events
+          LrTasks.yield()
+
+          -- Did another callback already decide to close the dialog?
+          if exitDialog then
+            break
+          end
+
+          -- Have the plugin settings changed?
+          if getSettingsSignature() ~= previousSettingsSignature
+          then
+            requestRefresh()
+            break
+          end
+
+          -- Retrieve the current photo
+          local currentPhoto = catalog:getTargetPhoto()
+          if currentPhoto then
+
+            -- Has the crop changed?
+            local tool = LrDevelopController.getSelectedTool()
+            if tool ~= "crop" then
+              -- Don't check every change made in the crop tool; only check the end result.
+              local ok, cropSignature = LrTasks.pcall(getCropSignature, currentPhoto)
+              if ok then
+                if cropSignature ~= previousCropSignature then
+                  Log.logInfo("FocusPoint", "Crop changed. Reopening dialog.")
+                  requestRefresh()
+                  break
+                end
+              end
+            end
+
+            -- Have Transform operations been performed?
+            local ok, transformSignature = LrTasks.pcall(getTransformSignature, currentPhoto)
+            if ok then
+              if transformSignature ~= previousTransformSignature then
+                Log.logInfo("FocusPoint", "Transform settings changed. Reopening dialog.")
+                requestRefresh()
+                break
+              end
+            end
+          else
+            -- The current photo disappeared (typically because it was deleted).
+            -- Wait for selectionChangeObserver() to receive Lightroom's updated selection.
+            Log.logInfo("FocusPoint", "Photo vanished during polling (probably deleted by user)")
+            break
+          end
+
+          -- Poll every 0.5 seconds
+          LrTasks.sleep(0.5)
+        end
+      end)
+
+
+      local currentPhoto = catalog:getTargetPhoto()
+
+      if currentPhoto ~= targetPhoto
+      or getCropSignature(targetPhoto)      ~= originalCropSignature
+      or getTransformSignature(targetPhoto) ~= originalTransformSignature then
+        return "refresh"
+      end
+
+     local displayInfo = import 'LrSystemInfo'.displayInfo()
+
+      LrDialogs.presentFloatingDialog(_PLUGIN, {
+        title = appName .. " (Version " .. GlobalDefs.pluginDisplayVersion .. ")",
+        contents = dialogContents(),
+        block_task = true,
+        resizable = true,
+        save_frame = "FocusPointsFloatingDialogFrame",
+        -- onShow gives us the close/toFront handles for this dialog instance.
+        -- We need 'close' to programmatically dismiss the window when the
+        -- selection changes or a navigation/keyboard shortcut is used,
+        -- otherwise a new window would be stacked on top of the old one
+        -- on every iteration of the outer loop.
+        onShow = function(callForward)
+          if myIteration ~= dialogIteration then return end
+          floatingDialogClose = callForward and callForward.close
+        end,
+        -- User closed the floating dialog via window close button:
+        windowWillClose = function()
+          if myIteration ~= dialogIteration then return end
+          floatingDialogClose = nil  -- already closing, no need to call close()
+          if not exitDialog then
+            userResponse = "ok"
+            exitDialog = true
+          end
+        end,
+        -- The user changed photo selection in Lightroom's Library view.
+        -- Refresh the plugin window with the newly selected photo.
+        -- Note: setting catalog:setSelectedPhotos(targetPhoto, {}) below also
+        -- triggers this observer; we filter that case via 'newPhoto ~= targetPhoto'.
+        selectionChangeObserver = function()
+          if myIteration ~= dialogIteration then return end
+          if exitDialog then return end
+          local newPhoto = catalog:getTargetPhoto()
+          if newPhoto and newPhoto ~= targetPhoto then
+            pendingNewPhoto = newPhoto
+            userResponse = "selectionChanged"
+            exitDialog = true
+            -- Dismiss the current dialog so the outer repeat loop can
+            -- present a freshly-built one for the newly selected photo.
+            dismissFloatingDialog()
+          end
+        end,
+      })
+      -- Block this task here while the floating dialog is alive.
+      -- Every callback that wants the dialog to close must set
+      -- 'exitDialog = true' AND dismiss the floating dialog
+      -- (closeDialog(), selectionChangeObserver, windowWillClose).
+      while not exitDialog do
+        LrTasks.sleep(0.1)
+      end
+
+      return userResponse
+    end
+
     -- Find the index 'current' of the target photo in set of selectedPhotos
     current = getPositionInSelection(targetPhoto, selectedPhotos)
+
+    local function activePhotoChanged()
+      -- Returns whether the selected photo in Lightroom has been changed
+      local activePhoto = catalog:getTargetPhoto()
+      return floatingDialog
+         and activePhoto and activePhoto ~= targetPhoto
+    end
+
 --[[----------------------------------------------------------------------------
     Main loop
 ------------------------------------------------------------------------------]]
 
     repeat
-
       -- Get logging ready for next photo
       Log.logInfo("FocusPoint", string.rep("=", 79))
       Log.resetErrorsWarnings()
@@ -1073,7 +1505,13 @@ local function showFocusPoint()
 
       -- Make the current photo the only selected one:
       -- otherwise potential flagging operations will apply to all selected photos
-      catalog:setSelectedPhotos(targetPhoto, {})
+      if not floatingDialog then
+        catalog:setSelectedPhotos(targetPhoto, {})
+      end
+
+      -- Save Crop and Transform settings for selected photo to detect whether there any updates while it is displayed
+      originalCropSignature      = getCropSignature(targetPhoto)
+      originalTransformSignature = getTransformSignature(targetPhoto)
 
       -- Build the views for the current photo. The 'Loading Data / Calculating
       -- Focus Point' progress dialog has been removed: in the new non-modal
@@ -1082,29 +1520,47 @@ local function showFocusPoint()
       photoView = nil
       infoView  = nil
       errorMsg  = nil
-      if targetPhoto:checkPhotoAvailability() then
-        local photoW, photoH = FocusPointDialog.calculatePhotoViewDimens(targetPhoto)
-        rendererTable = PointsRendererFactory.createRenderer(targetPhoto)
-        if rendererTable then
-          metadata  = ExifUtils.readMetadataAsTable(targetPhoto)
-          if metadata then
-            photoView = rendererTable.createPhotoView(targetPhoto, photoW, photoH, metadata)
-            infoView  = rendererTable.createInfoView(targetPhoto, props, metadata)
-            if not (photoView and infoView) then
-              errorMsg = "Internal error: Unable to create main window"
+
+      repeat
+        if targetPhoto:checkPhotoAvailability() then
+          local photoW, photoH = FocusPointDialog.calculatePhotoViewDimens(targetPhoto)
+
+          rendererTable = PointsRendererFactory.createRenderer(targetPhoto)
+          if rendererTable then
+
+            metadata = ExifUtils.readMetadataAsTable(targetPhoto)
+            if activePhotoChanged() then
+              userResponse = "refresh"
+              break
             end
-            -- Update the roll and crop angle display
-            initializeStraightenControl(targetPhoto)
+
+            if metadata then
+
+              photoView = rendererTable.createPhotoView(targetPhoto, photoW, photoH, metadata)
+              if activePhotoChanged() then
+                rendererTable.cleanup()
+                userResponse = "refresh"
+                break
+              end
+
+              infoView = rendererTable.createInfoView(targetPhoto, props, metadata)
+              if not (photoView and infoView) then
+                errorMsg = "Internal error: Unable to create main window"
+              end
+
+              -- Update the roll and crop angle display
+              initializeStraightenControl(targetPhoto)
+            else
+              errorMsg = "Unable to read the photo's metadata using ExifTool"
+            end
           else
-            errorMsg = "Unable to read the photo's metadata using ExifTool"
+            -- just to have this case covered - normally this condition should not occur
+            errorMsg = "Internal error: Unmapped points renderer"
           end
         else
-          -- just to have this case covered - normally this condition should not occur
-          errorMsg = "Internal error: Unmapped points renderer"
+          errorMsg = "Photo is not available. Make sure hard drives are attached and try again"
         end
-      else
-        errorMsg = "Photo is not available. Make sure hard drives are attached and try again"
-      end
+      until true
 
       -- photoView should never be nil in the absence of a fatal error
       local skipMainWindow
@@ -1138,18 +1594,36 @@ local function showFocusPoint()
         -- Write the final log entries for this photo before opening the dialog window
         stopTimer = LrDate.currentTime()
         Log.logInfo("FocusPoint", string.format(
-          "Open Dialog ( %.2f seconds, source=%s )",
+          "Open Dialog (%.2f seconds, mode=%s, source=%s)",
           stopTimer-startTimer,
+          FocusPointPrefs.displayModeName[prefs.displayMode],
           FocusPointPrefs.displayModeName[rendererTable.imageSource]))
 
-        -- Open the plugin window and dialog
         clicked = false
-        userResponse = runModalDialog()
+
+        if floatingDialog then
+          userResponse = runFloatingDialog()
+        else
+          userResponse = runModalDialog()
+        end
 
         if userResponse == "next" then
           nextPhoto()
         elseif userResponse == "previous" then
           previousPhoto()
+        elseif userResponse == "selectionChanged" and pendingNewPhoto then
+          -- Make the photo selected in Library the next one to be displayed
+          targetPhoto = pendingNewPhoto
+          -- If the new photo happens to be in the original 'selectedPhotos' set,
+          -- update the running index so navigation stays consistent.
+          for i, photo in ipairs(selectedPhotos) do
+            if photo == pendingNewPhoto then
+              current = i
+              break
+            end
+          end
+        else
+          -- userResponse == "refresh" -> refresh display for this photo
         end
 
         -- Clean up

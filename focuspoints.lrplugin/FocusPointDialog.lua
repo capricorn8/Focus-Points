@@ -25,6 +25,7 @@
 local FocusPointDialog = {}
 
 -- Imported LR namespaces
+local LrPrefs          = import  'LrPrefs'
 local LrView           = import  'LrView'
 
 -- Required Lua definitions
@@ -34,6 +35,8 @@ local Log              = require 'Log'
 local Utils            = require 'Utils'
 
 GlobalDefs.currentPhoto = nil
+
+local previewWidth, previewHeight
 
 --[[----------------------------------------------------------------------------
   public int width, int height
@@ -46,6 +49,7 @@ GlobalDefs.currentPhoto = nil
   - On Windows: Display scaling factor (Auto or user-defined)
 ------------------------------------------------------------------------------]]
 function FocusPointDialog.calculatePhotoViewDimens(photo)
+  local prefs = LrPrefs.prefsForPlugin( nil )
 
   -- Retrieve photo dimensions
   local dimens = photo:getFormattedMetadata("croppedDimensions")
@@ -54,9 +58,10 @@ function FocusPointDialog.calculatePhotoViewDimens(photo)
     "Image: %s (%s x %s)", photo:getFormattedMetadata('fileName'), w, h))
 
   -- Take user-defined plugin window size into account
-  local windowSize    = FocusPointPrefs.getPluginWindowScale()
-  local contentWidth  = GlobalDefs.appWidth  * windowSize
-  local contentHeight = GlobalDefs.appHeight * windowSize
+  local windowScale   = FocusPointPrefs.getPluginWindowScale()
+  local display       = FocusPointPrefs.getPluginWindowDisplay(prefs.pluginWindowDisplay)
+  local contentWidth  = display.width  * windowScale
+  local contentHeight = display.height * windowScale
 
   -- Take Windows scaling factor into account
   if WIN_ENV then
@@ -84,38 +89,62 @@ function FocusPointDialog.calculatePhotoViewDimens(photo)
     end
   end
 
+  if prefs.secondScreenMode and prefs.photoViewAspectRatio ~= 0 then
+    -- Store preview panel dimensions for later view creation
+    previewHeight = contentHeight
+    previewWidth  = contentHeight * prefs.photoViewAspectRatio
+    -- Adjust dimensions of previewPanel if it doesn't fit display dimensions
+    if previewWidth > contentWidth then
+      previewWidth  = contentWidth
+      previewHeight = contentWidth / prefs.photoViewAspectRatio
+    end
+
+    -- Adjust dimensions of photo if it does not fit preview panel
+    if photoWidth > previewWidth then
+      photoHeight = photoHeight * previewWidth/photoWidth
+      photoWidth  = previewWidth
+    elseif photoHeight > previewHeight then
+      photoWidth  = photoWidth * previewHeight/photoHeight
+      photoHeight = previewHeight
+    end
+  end
+
   return math.floor(photoWidth), math.floor(photoHeight)
 end
 
 --[[----------------------------------------------------------------------------
   public table
-  createDialog(_photo, photoView, infoView, kbdShortcutInput)
+  createDialog(_photo, photoView, infoView, kbdShortcutInput, controlPanel)
 
-  Creates the view container for the entire dialog except the accessory view.
-------------------------------------------------------------------------------]]
-function FocusPointDialog.createDialog(photoView, infoView, kbdShortcutInput, checkFAQ)
+  Creates the view container for the entire dialog.
+  ----------------------------------------------------------------------------]]
+function FocusPointDialog.createDialog(photoView, infoView, kbdShortcutInput, whatsNewFAQ, displayModeSelector)
+  local prefs = LrPrefs.prefsForPlugin( nil )
   local f = LrView.osFactory()
 
   local function previewPanel()
-    -- Preview area has the same dimensions as the photo
-    return f:row {
-      f:spacer {}, photoView, f:spacer {},
-    }
+    if prefs.secondScreenMode then
+      -- Place photo in the center of the preview area, which has a fixed aspect ratio.
+      return f:column {
+        height = previewHeight,
+        f:spacer { fill_vertical = 1 },
+        f:row {
+          width = previewWidth,
+          f:spacer { fill_horizontal = 1 },
+          photoView,
+          f:spacer { fill_horizontal = 1 },
+          f:spacer { fill_vertical = 1 },
+        },
+        f:spacer { fill_vertical = 1 },
+      }
+    else
+      -- Preview area has the same dimensions as the photo
+      return f:row {
+        f:spacer {}, photoView, f:spacer {},
+      }
+    end
   end
 
---[[
-  return f:view {
-    f:column {
-       f:row {
-         kbdShortcutInput,
-       },
-       f:row {
-         f:column { photoView },
-         f:column { fill_vertical = 1, infoView },
-       }
-    }
-  }
---]]
   return f:view {
     f:row {
       f:column {
@@ -123,7 +152,9 @@ function FocusPointDialog.createDialog(photoView, infoView, kbdShortcutInput, ch
           f:spacer {},
           f:column { kbdShortcutInput },
           f:spacer { fill_horizontal = 1 },
-          f:column { checkFAQ },
+          f:column { whatsNewFAQ },
+          f:spacer { fill_horizontal = 1 },
+          f:column { displayModeSelector },
           f:spacer { width = 8}
         },
         previewPanel(),
@@ -134,7 +165,6 @@ function FocusPointDialog.createDialog(photoView, infoView, kbdShortcutInput, ch
       },
     },
   }
-
 end
 
 return FocusPointDialog

@@ -1,6 +1,6 @@
 --[[
-  Original work Â© Whizzbang Inc
-  Ongoing maintenance and modifications Â© 2026 Karsten Gieselmann
+  Original work © Whizzbang Inc
+  Ongoing maintenance and modifications © 2026 Karsten Gieselmann
 
   Licensed under the Apache License, Version 2.0 (the "License");
   you may not use this file except in compliance with the License.
@@ -52,7 +52,7 @@ local createParts, splitForColumns
 ------------------------------------------------------------------------------]]
 local function showMetadata()
 
-  LrFunctionContext.callWithContext("showDialog", function(_context)
+  LrFunctionContext.callWithContext("showDialog", function()
 
     local catalog = LrApplication.activeCatalog()
     local targetPhoto = catalog:getTargetPhoto()
@@ -74,9 +74,9 @@ local function showMetadata()
     Log.logInfo("Metadata", string.rep("=", 72))
     Log.logInfo("Metadata", "Image: " .. targetPhoto:getRawMetadata("path"))
 
-    LrTasks.startAsyncTask(function(_context)
+    LrTasks.startAsyncTask(function()
 
-      LrFunctionContext.callWithContext("function", function(_dialogContext)
+      LrFunctionContext.callWithContext("function", function()
         local column1, column2, column3, column1Length, column2Length, column3Length, numLines
 
 --      if debug then Debug.pauseIfAsked() end

@@ -91,6 +91,11 @@ FocusPointPrefs.displayModeName    = {"Preview", "Export", "Direct", "Export (fa
 FocusPointPrefs.secondScreenBehaviorFollow      = "Follow"
 FocusPointPrefs.secondScreenBehaviorInteractive = "Interactive"
 
+-- Focus Mask quality
+FocusPointPrefs.focusMaskQualityStandard = 0
+FocusPointPrefs.focusMaskQualityHigh     = 1
+FocusPointPrefs.focusMaskQualityMax      = 2
+
 -- Definitions to handle Update mechanism
 local previewBuildNumbers         = 8000 -- .. 8999 reserved range for preview build numbers
 local preReleaseBuildNumbers      = 9000 -- .. 9999 reserved range for pre-release build numbers
@@ -188,40 +193,44 @@ local bind = LrView.bind
 ------------------------------------------------------------------------------]]
 function FocusPointPrefs.InitializePrefs(prefs)
   -- Set any undefined properties to their default values
-  if not prefs.screenScaling                    then prefs.screenScaling              = 0 end
-  if not prefs.pluginWindowSize                 then prefs.pluginWindowSize           = PLUGIN_WINDOW_SIZE_DEFAULT end
-  if not prefs.pluginWindowDisplay              then prefs.pluginWindowDisplay        = PLUGIN_WINDOW_DISPLAY_AUTO end
-  if     prefs.secondScreenMode          == nil then prefs.secondScreenMode           = true      end
-  if not prefs.secondScreenBehavior             then prefs.secondScreenBehavior       = FocusPointPrefs.secondScreenBehaviorInteractive end
-  if not prefs.photoViewAspectRatio             then prefs.photoViewAspectRatio       = 3/2       end
-  if     prefs.truncateLongText          == nil then prefs.truncateLongText           = true      end
-  if not prefs.truncateLimit                    then prefs.truncateLimit              = 32        end
-  if     prefs.hideKofiControl           == nil then prefs.hideKofiControl            = false     end
-  if not prefs.focusBoxSize                     then prefs.focusBoxSize               = FocusPointPrefs.focusBoxSize[FocusPointPrefs.initfocusBoxSize] end
-  if not prefs.focusBoxColor                    then prefs.focusBoxColor              = "red"     end
-  if not prefs.selectedAfPointColor             then prefs.selectedAfPointColor       = "white"   end
-  if not prefs.inactiveAfPointColor             then prefs.inactiveAfPointColor       = "grey"    end
-  if not prefs.faceSubjectColor                 then prefs.faceSubjectColor           = "yellow"  end
-  if     prefs.straightenControls        == nil then prefs.straightenControls         = true      end
-  if     prefs.taggingControls           == nil then prefs.taggingControls            = true      end
-  if     prefs.keyboardLayout            == nil then prefs.keyboardLayout             = KeyboardLayout.notInitialized end
-  if not prefs.loggingLevel                     then prefs.loggingLevel               = "AUTO"    end
-  if     prefs.overwriteCropAngle        == nil then prefs.overwriteCropAngle         = false     end
-  if     prefs.overwriteCropAngleWarning == nil then prefs.overwriteCropAngleWarning  = false     end
-  if     prefs.overwriteTransform        == nil then prefs.overwriteTransform         = false     end
-  if     prefs.overwriteTransformWarning == nil then prefs.overwriteTransformWarning  = false     end
-  if     prefs.straightenLimits          == nil then prefs.straightenLimits           = false     end
-  if not prefs.straightenLimitLow               then prefs.straightenLimitLow         = -0        end
-  if not prefs.straightenLimitHigh              then prefs.straightenLimitHigh        =  45       end
-  if not prefs.straightenSummaryCondition       then prefs.straightenSummaryCondition = "SKIPPED" end
-  if     prefs.straightenApplyBias       == nil then prefs.straightenApplyBias        = false     end
-  if not prefs.straightenBias                   then prefs.straightenBias             = 0.0       end
-  if     prefs.checkForUpdates           == nil then prefs.checkForUpdates            = true      end
-  if     prefs.keyboardInput             == nil then prefs.keyboardInput              = FocusPointPrefs.kbdInputRegular end
-  if     prefs.previewFallback           == nil then prefs.previewFallback            = true      end
-  if not prefs.previewTimeout                   then prefs.previewTimeout             = 0.5       end
-  if     prefs.previewShowProgress       == nil then prefs.previewShowProgress        = true      end
-  if not prefs.previewProgressDelay             then prefs.previewProgressDelay       = 0.5       end
+  if not prefs.screenScaling                    then prefs.screenScaling                = 0 end
+  if not prefs.pluginWindowSize                 then prefs.pluginWindowSize             = PLUGIN_WINDOW_SIZE_DEFAULT end
+  if not prefs.pluginWindowDisplay              then prefs.pluginWindowDisplay          = PLUGIN_WINDOW_DISPLAY_AUTO end
+  if     prefs.secondScreenMode          == nil then prefs.secondScreenMode             = true      end
+  if not prefs.secondScreenBehavior             then prefs.secondScreenBehavior         = FocusPointPrefs.secondScreenBehaviorInteractive end
+  if not prefs.photoViewAspectRatio             then prefs.photoViewAspectRatio         = 3/2       end
+  if     prefs.truncateLongText          == nil then prefs.truncateLongText             = true      end
+  if not prefs.truncateLimit                    then prefs.truncateLimit                = 32        end
+  if     prefs.hideKofiControl           == nil then prefs.hideKofiControl              = false     end
+  if not prefs.focusBoxSize                     then prefs.focusBoxSize                 = FocusPointPrefs.focusBoxSize[FocusPointPrefs.initfocusBoxSize] end
+  if not prefs.focusBoxColor                    then prefs.focusBoxColor                = "red"     end
+  if not prefs.selectedAfPointColor             then prefs.selectedAfPointColor         = "white"   end
+  if not prefs.inactiveAfPointColor             then prefs.inactiveAfPointColor         = "grey"    end
+  if not prefs.faceSubjectColor                 then prefs.faceSubjectColor             = "yellow"  end
+  if     prefs.straightenControls        == nil then prefs.straightenControls           = true      end
+  if     prefs.taggingControls           == nil then prefs.taggingControls              = true      end
+  if     prefs.keyboardLayout            == nil then prefs.keyboardLayout               = KeyboardLayout.notInitialized end
+  if not prefs.loggingLevel                     then prefs.loggingLevel                 = "AUTO"    end
+  if     prefs.overwriteCropAngle        == nil then prefs.overwriteCropAngle           = false     end
+  if     prefs.overwriteCropAngleWarning == nil then prefs.overwriteCropAngleWarning    = false     end
+  if     prefs.overwriteTransform        == nil then prefs.overwriteTransform           = false     end
+  if     prefs.overwriteTransformWarning == nil then prefs.overwriteTransformWarning    = false     end
+  if     prefs.straightenLimits          == nil then prefs.straightenLimits             = false     end
+  if not prefs.straightenLimitLow               then prefs.straightenLimitLow           = -0        end
+  if not prefs.straightenLimitHigh              then prefs.straightenLimitHigh          =  45       end
+  if not prefs.straightenSummaryCondition       then prefs.straightenSummaryCondition   = "SKIPPED" end
+  if     prefs.straightenApplyBias       == nil then prefs.straightenApplyBias          = false     end
+  if not prefs.straightenBias                   then prefs.straightenBias               = 0.0       end
+  if not prefs.focusMaskQuality                 then prefs.focusMaskQuality             = FocusPointPrefs.focusMaskQualityStandard end
+  if not prefs.focusMaskSensitivity             then prefs.focusMaskSensitivity         = 5         end
+  if not prefs.focusMaskColor                   then prefs.focusMaskColor               = "green"   end
+  if not prefs.focusMaskRetainDialogChanges     then prefs.focusMaskRetainDialogChanges = false     end
+  if     prefs.checkForUpdates           == nil then prefs.checkForUpdates              = true      end
+  if     prefs.keyboardInput             == nil then prefs.keyboardInput                = FocusPointPrefs.kbdInputRegular end
+  if     prefs.previewFallback           == nil then prefs.previewFallback              = true      end
+  if not prefs.previewTimeout                   then prefs.previewTimeout               = 0.5       end
+  if     prefs.previewShowProgress       == nil then prefs.previewShowProgress          = true      end
+  if not prefs.previewProgressDelay             then prefs.previewProgressDelay         = 0.5       end
 
   -- Check if the most recently used display for the plugin is still valid
   -- E.g. if a secondary display has been removed from the setup
@@ -898,9 +907,8 @@ function FocusPointPrefs.genSectionsForBottomOfDialog( f )
     return {
       title = "Display",
       displayScaleFactor(),
-      pluginWindowSize(),
---    windowSizeReference(),
---    displayModeSetting(),
+      windowSizeReference(),
+      displayModeSetting(),
       previewGenerationSettings(),
     }
   end
@@ -1187,7 +1195,7 @@ function FocusPointPrefs.genSectionsForBottomOfDialog( f )
       truncateLongText(),
     }
   end
-  local function sectionStraighteningOptions()
+  local function sectionStraightening()
     return
     {
       title = "Straightening",
@@ -1327,6 +1335,98 @@ function FocusPointPrefs.genSectionsForBottomOfDialog( f )
         },
         f:static_text {
           title = "When to open the summary dialog after straightening"
+        },
+      },
+    }
+  end
+  local function sectionFocusMask()
+    return
+    {
+      title = "Focus Mask",
+      bind_to_object = prefs,
+      spacing = f:control_spacing(),
+      f:row {
+        bind_to_object = prefs,
+        spacing = f:control_spacing(),
+        f:popup_menu {
+          title = "focusMaskQuality",
+          value = bind("focusMaskQuality"),
+          width_in_chars = dropDownWidth,
+          items = {
+            { title = "Standard", value = FocusPointPrefs.focusMaskQualityStandard },
+            { title = "High",     value = FocusPointPrefs.focusMaskQualityHigh },
+            { title = "Max",      value = FocusPointPrefs.focusMaskQualityMax },
+          }
+        },
+        f:static_text {
+          title = "Default Quality. Select the resolution used to generate the Focus Mask.\nHigher quality provides more detail but requires more processing.",
+        },
+--      f:spacer{fill_horizontal = 1},
+--      clickForHelp( urlHelpOnFocusMask ),
+      },
+      f:row {
+        bind_to_object = prefs,
+        spacing = f:control_spacing(),
+        f:popup_menu {
+          title = "focusMaskSensitivity",
+          value = bind("focusMaskSensitivity"),
+          width_in_chars = dropDownWidth,
+          items = {
+            { title  = "1", value =  1},
+            { title  = "2", value =  2 },
+            { title  = "3", value =  3 },
+            { title  = "4", value =  4 },
+            { title  = "5", value =  5 },
+            { title  = "6", value =  6 },
+            { title  = "7", value =  7 },
+            { title  = "8", value =  8 },
+            { title  = "9", value =  9 },
+            { title = "10", value = 10 },
+          }
+        },
+        f:static_text {
+          title = "Default Sensitivity. Adjust how much image detail is highlighted.\nHigher values include more areas; lower values highlight only stronger sharpness responses.",
+        },
+      },
+      f:row {
+        bind_to_object = prefs,
+        spacing = f:control_spacing(),
+        f:popup_menu {
+          title = "focusMaskColor",
+          value = bind("focusMaskColor"),
+          width_in_chars = dropDownWidth,
+          items = {
+            { title = "Green",   value = "green"   },
+            { title = "Red",     value = "red"     },
+            { title = "Yellow",  value = "yellow"  },
+            { title = "Blue",    value = "blue"    },
+            { title = "Magenta", value = "magenta" },
+          },
+        },
+        f:row {
+          spacing = 0,
+          f:static_text {
+            title = "Default Color. Select the color used for the Focus Mask overlay."
+          },
+        },
+      },
+      f:row {
+        bind_to_object = prefs,
+        spacing = f:control_spacing(),
+        f:popup_menu {
+          title = "focusMaskRetainDialogChanges",
+          value = bind("focusMaskRetainDialogChanges"),
+          width_in_chars = dropDownWidth,
+          items = {
+            { title = "On",  value = true },
+            { title = "Off", value = false },
+          },
+        },
+        f:row {
+          spacing = 0,
+          f:static_text {
+            title = "Retain Dialog Changes. Save Quality, Sensitivity, and Color changes when closing the Focus Mask dialog.\nThese values will be restored the next time it is opened.",
+          },
         },
       },
     }
@@ -1518,10 +1618,11 @@ function FocusPointPrefs.genSectionsForBottomOfDialog( f )
   end
 
   add(sectionDisplay())
---add(sectionSecondScreen())
+  add(sectionSecondScreen())
   add(sectionMarkerAppearance())
   add(sectionUserInterface())
-  add(sectionStraighteningOptions())
+  add(sectionStraightening())
+  add(sectionFocusMask())
   add(sectionLogging())
   add(sectionUpdates())
   add(sectionSupport())

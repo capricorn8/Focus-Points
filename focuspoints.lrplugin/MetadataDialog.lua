@@ -1,6 +1,6 @@
 --[[
-  Original work Â© Whizzbang Inc
-  Ongoing maintenance and modifications Â© 2026 Karsten Gieselmann
+  Original work © Whizzbang Inc
+  Ongoing maintenance and modifications © 2026 Karsten Gieselmann
 
   Licensed under the Apache License, Version 2.0 (the "License");
   you may not use this file except in compliance with the License.
@@ -56,6 +56,7 @@ function MetadataDialog.showDialog(
   local result
 
   LrFunctionContext.callWithContext("showMetadataDialog", function(context)
+    local prefs = LrPrefs.prefsForPlugin( nil )
 
     local bool_to_number={ [true]=1, [false]=0 }
 
@@ -63,8 +64,13 @@ function MetadataDialog.showDialog(
     local properties = LrBinding.makePropertyTable( context )
     local delimiter = "\r"  -- carriage return; used to separate individual entries in column1 and column2 strings
 
-    local windowSize    = FocusPointPrefs.getPluginWindowScale()
-    local contentHeight = GlobalDefs.appHeight * windowSize
+    -- Take user-defined plugin window size into account
+    local windowScale   = FocusPointPrefs.getPluginWindowScale()
+    local display       = FocusPointPrefs.getPluginWindowDisplay()
+    local contentWidth  = display.width  * windowScale
+    local contentHeight = display.height * windowScale
+
+    local contentHeight = display.height * windowScale
     local contentWidth  = contentHeight * 0.7                    -- minimum width of dialog window
 
     -- Consider user-defined display scaling value on Windows
