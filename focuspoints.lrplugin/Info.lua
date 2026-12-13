@@ -65,10 +65,10 @@ return {
       minor      = 0,
       revision   = 0,
       build      = 9500,
-      display    = "4 PRE Mask",
+      display    = "4 PRE M1",
       -- custom additions:
       channel    = "prerelease",
-      branch     = "v4",
+      branch     = "v4_mask",
       rawBaseUrl = "https://raw.githubusercontent.com/focuspointslrc/Focus-Points/",
   },
 
