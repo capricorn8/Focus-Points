@@ -45,13 +45,14 @@ SENSITIVITY_THRESHOLD_FRACTIONS = (
 SENSITIVITY_FLOOR_FRACTIONS = (
     1.00, 0.96, 0.92, 0.88, 0.84, 0.80, 0.76, 0.72, 0.68, 0.64
 )
-OVERLAY_COLOR_ORDER = ("Green", "Red", "Yellow", "Blue", "Magenta")
+OVERLAY_COLOR_ORDER = ("Green", "Red", "Yellow", "Cyan", "Magenta", "White")
 OVERLAY_COLORS_RGB = {
     "Green": (0, 255, 0),
-    "Red": (255, 0, 0),
+    "Red": (255, 0, 0 ),
     "Yellow": (255, 255, 0),
-    "Blue": (0, 0, 255),
+    "Cyan": (0, 220, 255),
     "Magenta": (255, 0, 255),
+    "White": (255, 255, 255),
 }
 
 
@@ -367,7 +368,7 @@ def composite_variants(image_path, alpha_path, quality, opacity, composite_paths
     if opacity < 0 or opacity > 1:
         raise ValueError("Opacity must be between 0 and 1")
     if len(composite_paths) != len(OVERLAY_COLOR_ORDER):
-        raise ValueError("Exactly five color composite paths are required")
+        raise ValueError("Exactly six color composite paths are required")
 
     image_load_start = time.perf_counter()
     image = read_image(image_path)
@@ -880,8 +881,8 @@ def main(argv):
     elif operation == "render" and len(argv) == 8:
         render_mask(argv[2], argv[3], argv[4], argv[5],
                     int(argv[6]), float(argv[7]))
-    elif operation == "composite" and len(argv) == 11:
-        composite_variants(argv[2], argv[3], argv[4], float(argv[5]), argv[6:11])
+    elif operation == "composite" and len(argv) == 12:
+        composite_variants(argv[2], argv[3], argv[4], float(argv[5]), argv[6:12])
     else:
         raise ValueError("Invalid operation or argument count")
 

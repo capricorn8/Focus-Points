@@ -224,6 +224,7 @@ function FocusPointPrefs.InitializePrefs(prefs)
   if not prefs.focusMaskQuality                 then prefs.focusMaskQuality             = FocusPointPrefs.focusMaskQualityStandard end
   if not prefs.focusMaskSensitivity             then prefs.focusMaskSensitivity         = 5         end
   if not prefs.focusMaskColor                   then prefs.focusMaskColor               = "green"   end
+  if prefs.focusMaskColor == "blue" then prefs.focusMaskColor = "green" end
   if not prefs.focusMaskRetainDialogChanges     then prefs.focusMaskRetainDialogChanges = false     end
   if     prefs.checkForUpdates           == nil then prefs.checkForUpdates              = true      end
   if     prefs.keyboardInput             == nil then prefs.keyboardInput                = FocusPointPrefs.kbdInputRegular end
@@ -1399,8 +1400,9 @@ function FocusPointPrefs.genSectionsForBottomOfDialog( f )
             { title = "Green",   value = "green"   },
             { title = "Red",     value = "red"     },
             { title = "Yellow",  value = "yellow"  },
-            { title = "Blue",    value = "blue"    },
+            { title = "Cyan",    value = "cyan"    },
             { title = "Magenta", value = "magenta" },
+            { title = "White",   value = "white"   },
           },
         },
         f:row {

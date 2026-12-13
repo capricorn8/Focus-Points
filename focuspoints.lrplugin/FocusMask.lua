@@ -60,7 +60,7 @@ local OPACITY_IDLE_DELAY = 0.9
 -- form part of the Combined response-map cache identity.
 local COMBINED_LAPLACIAN_WEIGHT = 0.5
 local COMBINED_TENENGRAD_WEIGHT = 0.5
-local OVERLAY_COLOR_NAMES = { "Green", "Red", "Yellow", "Blue", "Magenta" }
+local OVERLAY_COLOR_NAMES = { "Green", "Red", "Yellow", "Cyan", "Magenta", "White" }
 local RETAINED_QUALITY_PREF = "focusMaskRetainedQuality"
 local RETAINED_SENSITIVITY_PREF = "focusMaskRetainedSensitivity"
 local RETAINED_COLOR_PREF = "focusMaskRetainedColor"
@@ -91,7 +91,7 @@ end
 local function colorFromPreference(value)
   local colorNames = {
     green = "Green", red = "Red", yellow = "Yellow",
-    blue = "Blue", magenta = "Magenta",
+    cyan = "Cyan", magenta = "Magenta", white = "White",
   }
   return colorNames[string.lower(tostring(value or ""))]
 end
@@ -563,9 +563,28 @@ end
 
 local function runOpenCvProcessor(session, arguments, expectedOutput, operation)
   local scriptPath = LrPathUtils.child(_PLUGIN.path, "FocusMaskResize.py")
-  local bundledProcessor = LrPathUtils.child(_PLUGIN.path, "bin")
-  bundledProcessor = LrPathUtils.child(bundledProcessor,
-    WIN_ENV and "FocusMaskProcessor.exe" or "FocusMaskProcessor")
+  local processorRoot = LrPathUtils.child(_PLUGIN.path, "bin")
+  processorRoot = LrPathUtils.child(processorRoot, "FocusMaskProcessor")
+  local bundledProcessor
+  if WIN_ENV then
+    bundledProcessor = LrPathUtils.child(processorRoot, "windows-x86_64")
+    bundledProcessor = LrPathUtils.child(bundledProcessor,
+      "FocusMaskProcessor.exe")
+  else
+    local architecture
+    if type(LrSystemInfo.architecture) == "function" then
+      local architectureOk, architectureValue = pcall(LrSystemInfo.architecture)
+      if architectureOk then architecture = architectureValue end
+    end
+    if architecture ~= "arm64" then
+      error("Focus Mask is unavailable on this Mac. This build supports " ..
+        "Apple Silicon (arm64) only; detected architecture: " ..
+        tostring(architecture or "unknown") .. ".")
+    end
+    bundledProcessor = LrPathUtils.child(processorRoot, "macos-arm64")
+    bundledProcessor = LrPathUtils.child(bundledProcessor,
+      "FocusMaskProcessor")
+  end
   local stderrPath = LrPathUtils.child(session.tempPath,
     "focusmask-processor-error-" .. LrUUID.generateUUID() .. ".txt")
   local stdoutPath = LrPathUtils.child(session.tempPath,
@@ -1606,8 +1625,9 @@ function FocusMask.showDialog(photo)
             { title = "Green", value = "Green" },
             { title = "Red", value = "Red" },
             { title = "Yellow", value = "Yellow" },
-            { title = "Blue", value = "Blue" },
+            { title = "Cyan", value = "Cyan" },
             { title = "Magenta", value = "Magenta" },
+            { title = "White", value = "White" },
           },
         },
       }
