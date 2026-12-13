@@ -14,11 +14,26 @@ readonly MIN_MACOS_VERSION="${MACOSX_DEPLOYMENT_TARGET:-14.0}"
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 output_dir="${OUTPUT_DIR:-$script_dir/dist/macos-arm64}"
 runner_temp="${RUNNER_TEMP:-${TMPDIR:-/tmp}}"
-work_dir="$(mktemp -d "$runner_temp/focuspoints-imagemagick-XXXXXX")"
-build_dir="$work_dir/build area with spaces"
-stage_dir="$work_dir/stage area with spaces"
+diagnostics_dir="${IMAGEMAGICK_DIAGNOSTICS_DIR:-$runner_temp/imagemagick-macos-arm64-experimental-logs}"
+mkdir -p "$diagnostics_dir"
+
+# Autoconf's path expansion in ImageMagick 7.1.2-37 treats spaces in PREFIX
+# paths as shell token separators. Keep all source/build/install paths simple;
+# spaces are still tested in runtime image and relocated-install paths below.
+work_parent="$runner_temp"
+if [[ "$work_parent" == *' '* ]]; then
+  work_parent=/tmp
+fi
+work_dir="$(mktemp -d "$work_parent/focuspoints-imagemagick-XXXXXX")"
+build_dir="$work_dir/build"
+stage_dir="$work_dir/stage"
 
 cleanup() {
+  local config_log_path="$build_dir/ImageMagick-$IM_VERSION/config.log"
+  if [[ -f "$config_log_path" ]]; then
+    cp "$config_log_path" "$diagnostics_dir/config.log" \
+      || printf 'WARNING: could not preserve %s\n' "$config_log_path" >&2
+  fi
   rm -rf "$work_dir"
 }
 trap cleanup EXIT
@@ -83,6 +98,11 @@ cmake --install "$build_dir/jpeg-build"
 [[ -f "$jpeg_prefix/lib/libjpeg.a" ]] || fail "Static libjpeg archive was not produced."
 
 install_prefix="$build_dir/imagemagick-install"
+for configure_path in "$build_dir" "$im_source" "$jpeg_prefix" "$install_prefix"; do
+  [[ "$configure_path" != *' '* ]] \
+    || fail "ImageMagick configure source/build/install paths cannot contain spaces: $configure_path"
+done
+
 export CC=clang
 export CXX=clang++
 export MACOSX_DEPLOYMENT_TARGET="$MIN_MACOS_VERSION"
@@ -92,7 +112,7 @@ export CPPFLAGS="-I$jpeg_prefix/include -arch arm64 -mmacosx-version-min=$MIN_MA
 export LDFLAGS="-L$jpeg_prefix/lib -arch arm64 -mmacosx-version-min=$MIN_MACOS_VERSION"
 export PKG_CONFIG_PATH="$jpeg_prefix/lib/pkgconfig"
 export PKG_CONFIG_LIBDIR="$jpeg_prefix/lib/pkgconfig:/usr/lib/pkgconfig"
-configure_log="$build_dir/configure.log"
+configure_log="$diagnostics_dir/configure.log"
 
 (
   cd -- "$im_source"
@@ -122,11 +142,9 @@ configure_log="$build_dir/configure.log"
     --without-gvc \
     --without-heic \
     --without-jbig \
-    --without-jp2 \
     --without-jxl \
     --without-lcms \
     --without-lqr \
-    --without-ltdl \
     --without-lzma \
     --without-openexr \
     --without-openjp2 \
