@@ -47,7 +47,7 @@ require_command() {
   command -v "$1" >/dev/null 2>&1 || fail "Required build command is missing: $1"
 }
 
-for command_name in curl tar shasum clang clang++ make cmake otool lipo sw_vers awk grep find cp mkdir mv du sysctl; do
+for command_name in curl tar shasum clang clang++ make cmake otool lipo sw_vers awk grep find cp mkdir mv du sysctl env; do
   require_command "$command_name"
 done
 
@@ -201,6 +201,10 @@ distribution="$stage_dir/distribution"
 [[ -x "$install_prefix/bin/magick" ]] || fail "ImageMagick executable was not installed."
 [[ -d "$install_prefix/etc/ImageMagick-7" ]] || fail "ImageMagick configuration directory is missing."
 [[ -d "$install_prefix/share/ImageMagick-7" ]] || fail "ImageMagick share directory is missing."
+configure_xml_install="$install_prefix/lib/ImageMagick-7.1.2/config-Q16/configure.xml"
+[[ -s "$configure_xml_install" ]] \
+  || fail "Generated configure.xml was not installed at the architecture-specific config path: $configure_xml_install"
+[[ -s "$im_source/config/sRGB.icm" ]] || fail "ImageMagick sRGB profile is missing from the source archive."
 mkdir -p "$distribution/bin"
 cp -p "$install_prefix/bin/magick" "$distribution/bin/magick"
 cp -R "$install_prefix/etc/ImageMagick-7" "$distribution/etc-ImageMagick-7"
@@ -213,16 +217,27 @@ elif [[ -f "$jpeg_source/LICENSE" ]]; then
 else
   fail "Could not find the libjpeg-turbo license file."
 fi
-find "$install_prefix" -name sRGB.icc -type f -exec cp {} "$distribution/sRGB.icc" \;
+cp "$im_source/config/sRGB.icm" "$distribution/share-ImageMagick-7/sRGB.icm"
 
 # Put configuration/resource folders in the standard relative layout expected
 # by an --disable-installed ImageMagick build.
 mkdir -p "$distribution/etc" "$distribution/share"
 mv "$distribution/etc-ImageMagick-7" "$distribution/etc/ImageMagick-7"
 mv "$distribution/share-ImageMagick-7" "$distribution/share/ImageMagick-7"
-[[ -f "$distribution/etc/ImageMagick-7/policy.xml" ]] || fail "policy.xml missing from staged distribution."
-[[ -f "$distribution/etc/ImageMagick-7/configure.xml" ]] || fail "configure.xml missing from staged distribution."
-[[ -f "$distribution/etc/ImageMagick-7/colors.xml" ]] || fail "colors.xml missing from staged distribution."
+cp -p "$configure_xml_install" "$distribution/share/ImageMagick-7/configure.xml"
+for config_file in colors.xml delegates.xml log.xml mime.xml policy.xml \
+    quantization-table.xml thresholds.xml type.xml type-apple.xml \
+    type-dejavu.xml type-ghostscript.xml type-urw-base35.xml \
+    type-urw-base35-type1.xml type-windows.xml; do
+  [[ -s "$distribution/etc/ImageMagick-7/$config_file" ]] \
+    || fail "$config_file missing from staged configuration resources."
+done
+[[ -s "$distribution/share/ImageMagick-7/configure.xml" ]] || fail "configure.xml missing from staged share resources."
+for locale_file in english.xml francais.xml locale.xml; do
+  [[ -s "$distribution/share/ImageMagick-7/$locale_file" ]] \
+    || fail "$locale_file missing from staged share resources."
+done
+[[ -s "$distribution/share/ImageMagick-7/sRGB.icm" ]] || fail "sRGB.icm missing from staged share resources."
 
 run_smoke_tests() {
   local root="$1"
@@ -264,9 +279,19 @@ EOF
 
   "$magick" -list format | awk '$1 ~ /^JPEG[*]?$/ && $3 ~ /^rw-/ { found=1 } END { exit !found }' \
     || fail "JPEG read/write format support is missing."
-  printf 'JPEG read/write, vector drawing, path-with-spaces and resize test passed (%s).\n' "$dimensions"
+  local configure_output
+  mkdir -p "$test_dir/isolated home"
+  configure_output="$(env -u MAGICK_HOME -u MAGICK_CONFIGURE_PATH \
+    -u XDG_CONFIG_HOME "HOME=$test_dir/isolated home" \
+    "$magick" -list configure)"
+  awk '$1 == "PREFIX" { found=1 } END { exit !found }' <<<"$configure_output" \
+    || fail "ImageMagick did not load the staged configure.xml resource."
+  printf 'JPEG read/write, vector drawing, configure resource, path-with-spaces and resize test passed (%s).\n' "$dimensions"
 }
 
+# Hide the original install tree before testing so no test can pass by reading
+# a resource from the build/install prefix instead of the staged distribution.
+mv "$install_prefix" "$work_dir/imagemagick-install-hidden"
 run_smoke_tests "$distribution" "$stage_dir/original test run"
 
 architecture_info="$(lipo -info "$distribution/bin/magick")"
