@@ -12,10 +12,13 @@ readonly JPEG_TURBO_SHA256="075920b826834ac4ddf97661cc73491047855859affd671d5207
 readonly MIN_MACOS_VERSION="${MACOSX_DEPLOYMENT_TARGET:-14.0}"
 
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+script_path="$script_dir/build.sh"
 output_dir="${OUTPUT_DIR:-$script_dir/dist/macos-arm64}"
 runner_temp="${RUNNER_TEMP:-${TMPDIR:-/tmp}}"
 diagnostics_dir="${IMAGEMAGICK_DIAGNOSTICS_DIR:-$runner_temp/imagemagick-macos-arm64-experimental-logs}"
 mkdir -p "$diagnostics_dir"
+printf 'Build script: %s\n' "$script_path"
+printf 'Build script SHA-256: %s\n' "$(shasum -a 256 "$script_path" | awk '{ print $1 }')"
 
 # Autoconf's path expansion in ImageMagick 7.1.2-37 treats spaces in PREFIX
 # paths as shell token separators. Keep all source/build/install paths simple;
@@ -47,7 +50,7 @@ require_command() {
   command -v "$1" >/dev/null 2>&1 || fail "Required build command is missing: $1"
 }
 
-for command_name in curl tar shasum clang clang++ make cmake otool lipo sw_vers awk grep find cp mkdir mv du sysctl env; do
+for command_name in curl tar shasum clang clang++ make cmake otool lipo sw_vers awk grep find cp mkdir mv du sysctl env sort; do
   require_command "$command_name"
 done
 
@@ -95,7 +98,8 @@ cmake -S "$jpeg_source" -B "$build_dir/jpeg-build" \
   -DWITH_TURBOJPEG=FALSE
 cmake --build "$build_dir/jpeg-build" --parallel
 cmake --install "$build_dir/jpeg-build"
-[[ -f "$jpeg_prefix/lib/libjpeg.a" ]] || fail "Static libjpeg archive was not produced."
+[[ -f "$jpeg_prefix/lib/libjpeg.a" ]] \
+  || fail "Static libjpeg archive was not produced: $jpeg_prefix/lib/libjpeg.a"
 
 install_prefix="$build_dir/imagemagick-install"
 for configure_path in "$build_dir" "$im_source" "$jpeg_prefix" "$install_prefix"; do
@@ -198,13 +202,46 @@ validate_configure_row "OpenMP" "" "--enable-openmp=no" "no"
 rm -rf "$stage_dir/distribution"
 mkdir -p "$stage_dir/distribution"
 distribution="$stage_dir/distribution"
-[[ -x "$install_prefix/bin/magick" ]] || fail "ImageMagick executable was not installed."
-[[ -d "$install_prefix/etc/ImageMagick-7" ]] || fail "ImageMagick configuration directory is missing."
-[[ -d "$install_prefix/share/ImageMagick-7" ]] || fail "ImageMagick share directory is missing."
+[[ -x "$install_prefix/bin/magick" ]] \
+  || fail "ImageMagick executable was not installed: $install_prefix/bin/magick"
+[[ -d "$install_prefix/etc/ImageMagick-7" ]] \
+  || fail "ImageMagick configuration directory is missing: $install_prefix/etc/ImageMagick-7"
+[[ -d "$install_prefix/share/ImageMagick-7" ]] \
+  || fail "ImageMagick share directory is missing: $install_prefix/share/ImageMagick-7"
+configure_xml_generated="$im_source/config/configure.xml"
 configure_xml_install="$install_prefix/lib/ImageMagick-7.1.2/config-Q16/configure.xml"
+configure_xml_build_files="$(find "$build_dir" -type f -name configure.xml -print | sort)"
+configure_xml_install_files="$(find "$install_prefix" -type f -name configure.xml -print | sort)"
+printf 'configure.xml files in build tree (%s):\n' "$build_dir"
+printf '%s\n' "${configure_xml_build_files:-<none>}"
+printf 'configure.xml files in installation tree (%s):\n' "$install_prefix"
+printf '%s\n' "${configure_xml_install_files:-<none>}"
+
+print_stage_file_map() {
+  local source_root="$1"
+  local destination_root="$2"
+  local source_file relative_path
+  while IFS= read -r source_file; do
+    relative_path="${source_file#"$source_root"/}"
+    printf '  %s -> %s/%s\n' "$source_file" "$destination_root" "$relative_path"
+  done < <(find "$source_root" -type f -print | sort)
+}
+printf 'Configuration files to stage (source -> destination):\n'
+print_stage_file_map "$install_prefix/etc/ImageMagick-7" "$distribution/etc/ImageMagick-7"
+print_stage_file_map "$install_prefix/share/ImageMagick-7" "$distribution/share/ImageMagick-7"
+printf '  %s -> %s\n' "$configure_xml_install" "$distribution/share/ImageMagick-7/configure.xml"
+printf '  %s -> %s\n' "$im_source/config/sRGB.icm" "$distribution/share/ImageMagick-7/sRGB.icm"
+
+[[ -s "$configure_xml_generated" ]] \
+  || fail "Generated configure.xml missing at expected path: $configure_xml_generated"
 [[ -s "$configure_xml_install" ]] \
-  || fail "Generated configure.xml was not installed at the architecture-specific config path: $configure_xml_install"
-[[ -s "$im_source/config/sRGB.icm" ]] || fail "ImageMagick sRGB profile is missing from the source archive."
+  || fail "Installed configure.xml missing at expected path: $configure_xml_install (found: ${configure_xml_install_files:-<none>})"
+[[ -s "$im_source/config/sRGB.icm" ]] \
+  || fail "ImageMagick sRGB profile is missing from the source archive: $im_source/config/sRGB.icm"
+
+printf 'Staging executable: %s -> %s\n' \
+  "$install_prefix/bin/magick" "$distribution/bin/magick"
+
 mkdir -p "$distribution/bin"
 cp -p "$install_prefix/bin/magick" "$distribution/bin/magick"
 cp -R "$install_prefix/etc/ImageMagick-7" "$distribution/etc-ImageMagick-7"
@@ -215,7 +252,7 @@ if [[ -f "$jpeg_source/LICENSE.md" ]]; then
 elif [[ -f "$jpeg_source/LICENSE" ]]; then
   cp "$jpeg_source/LICENSE" "$distribution/LICENSE-libjpeg-turbo"
 else
-  fail "Could not find the libjpeg-turbo license file."
+  fail "Could not find a libjpeg-turbo license file at $jpeg_source/LICENSE.md or $jpeg_source/LICENSE"
 fi
 cp "$im_source/config/sRGB.icm" "$distribution/share-ImageMagick-7/sRGB.icm"
 
@@ -225,19 +262,26 @@ mkdir -p "$distribution/etc" "$distribution/share"
 mv "$distribution/etc-ImageMagick-7" "$distribution/etc/ImageMagick-7"
 mv "$distribution/share-ImageMagick-7" "$distribution/share/ImageMagick-7"
 cp -p "$configure_xml_install" "$distribution/share/ImageMagick-7/configure.xml"
+
+printf 'Staged distribution tree before validation (%s):\n' "$distribution"
+find "$distribution" -print | sort
+[[ -x "$distribution/bin/magick" ]] \
+  || fail "Staged ImageMagick executable is missing or not executable: $distribution/bin/magick"
 for config_file in colors.xml delegates.xml log.xml mime.xml policy.xml \
     quantization-table.xml thresholds.xml type.xml type-apple.xml \
     type-dejavu.xml type-ghostscript.xml type-urw-base35.xml \
     type-urw-base35-type1.xml type-windows.xml; do
   [[ -s "$distribution/etc/ImageMagick-7/$config_file" ]] \
-    || fail "$config_file missing from staged configuration resources."
+    || fail "Staged configuration file missing: $distribution/etc/ImageMagick-7/$config_file"
 done
-[[ -s "$distribution/share/ImageMagick-7/configure.xml" ]] || fail "configure.xml missing from staged share resources."
+[[ -s "$distribution/share/ImageMagick-7/configure.xml" ]] \
+  || fail "Staged configure.xml missing: $distribution/share/ImageMagick-7/configure.xml"
 for locale_file in english.xml francais.xml locale.xml; do
   [[ -s "$distribution/share/ImageMagick-7/$locale_file" ]] \
-    || fail "$locale_file missing from staged share resources."
+    || fail "Staged locale resource missing: $distribution/share/ImageMagick-7/$locale_file"
 done
-[[ -s "$distribution/share/ImageMagick-7/sRGB.icm" ]] || fail "sRGB.icm missing from staged share resources."
+[[ -s "$distribution/share/ImageMagick-7/sRGB.icm" ]] \
+  || fail "Staged sRGB profile missing: $distribution/share/ImageMagick-7/sRGB.icm"
 
 run_smoke_tests() {
   local root="$1"
@@ -259,7 +303,8 @@ run_smoke_tests() {
   "$magick" -size 1200x800 xc:white \
     -fill '#245070' -draw 'rectangle 40,40 1160,760' \
     -quality 88 "$source_image"
-  [[ -s "$source_image" ]] || fail "Could not create test JPEG at a path containing spaces."
+  [[ -s "$source_image" ]] \
+    || fail "Could not create test JPEG at expected path: $source_image"
 
   cat > "$script_file" <<EOF
 -read "$source_image"
@@ -272,7 +317,8 @@ run_smoke_tests() {
 -write "$output_image"
 EOF
   "$magick" -script "$script_file"
-  [[ -s "$output_image" ]] || fail "ImageMagick did not write the drawn JPEG output."
+  [[ -s "$output_image" ]] \
+    || fail "ImageMagick did not write the drawn JPEG output at expected path: $output_image"
   local dimensions
   dimensions="$("$magick" identify -format '%wx%h' "$output_image")"
   [[ "$dimensions" == "600x400" ]] || fail "Expected 600x400 aspect-preserving resize; got $dimensions."
@@ -285,7 +331,7 @@ EOF
     -u XDG_CONFIG_HOME "HOME=$test_dir/isolated home" \
     "$magick" -list configure)"
   awk '$1 == "PREFIX" { found=1 } END { exit !found }' <<<"$configure_output" \
-    || fail "ImageMagick did not load the staged configure.xml resource."
+    || fail "ImageMagick did not load staged configure.xml: $root/share/ImageMagick-7/configure.xml"
   printf 'JPEG read/write, vector drawing, configure resource, path-with-spaces and resize test passed (%s).\n' "$dimensions"
 }
 
