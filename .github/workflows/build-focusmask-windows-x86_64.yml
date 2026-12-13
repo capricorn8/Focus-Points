@@ -2,9 +2,6 @@ name: Build on Windows x86-64
 run-name: Build Windows x86-64 processor
 
 on:
-  push:
-    branches:
-      - v4_mask
   workflow_dispatch:
 
 permissions:

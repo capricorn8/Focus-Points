@@ -2,9 +2,6 @@ name: Build Focus Mask Processor (macOS ARM64)
 run-name: Build macOS ARM64 processor
 
 on:
-  push:
-    branches:
-      - v4_mask
   workflow_dispatch:
 
 permissions:
