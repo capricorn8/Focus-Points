@@ -199,7 +199,7 @@ jobs:
               shutil.rmtree(package_work)
           if archive.exists():
               archive.unlink()
-          staged_plugin.mkdir(parents=True)
+          staged_plugin.mkdir(parents=True, exist_ok=True)
 
           def require(condition, message):
               if not condition:
@@ -283,7 +283,7 @@ jobs:
                   "Windows artifact has an unexpected or incomplete onedir layout")
 
           processor_root = staged_plugin / "bin" / "FocusMaskProcessor"
-          processor_root.mkdir(parents=True)
+          processor_root.mkdir(parents=True, exist_ok=True)
           windows_target = processor_root / "windows-x86_64"
           ditto(windows_artifact, windows_target)
 
@@ -340,7 +340,7 @@ jobs:
               ditto(source_plugin / dirname, staged_plugin / dirname)
 
           staged_bin = staged_plugin / "bin"
-          staged_bin.mkdir()
+          staged_bin.mkdir(parents=True, exist_ok=True)
           for filename in ("exiftool.exe",):
               ditto(source_plugin / "bin" / filename, staged_bin / filename)
           for dirname in ("exiftool_files", "exiftool", "ImageMagick"):
@@ -419,7 +419,7 @@ jobs:
           subprocess.run(["/usr/bin/ditto", "-c", "-k", "--keepParent",
                           str(staged_plugin), str(archive)], check=True)
           require(archive.is_file() and archive.stat().st_size > 0, "final ZIP was not created")
-          archive_extract.mkdir(parents=True)
+          archive_extract.mkdir(parents=True, exist_ok=True)
           subprocess.run(["/usr/bin/ditto", "-x", "-k", str(archive),
                           str(archive_extract)], check=True)
           extracted_plugin = archive_extract / "focuspoints.lrplugin"
