@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Experimental, isolated source build for the Focus-Points macOS ARM64
-# ImageMagick distribution. This script does not touch the plugin's bin/ tree.
+# Production source build for the Focus-Points macOS ARM64 ImageMagick
+# distribution. This script only writes its macOS output under bin/ImageMagick.
 # Run on an Apple Silicon macOS 15 GitHub-hosted runner.
 
 readonly IM_VERSION="7.1.2-37"
@@ -13,9 +13,12 @@ readonly MIN_MACOS_VERSION="${MACOSX_DEPLOYMENT_TARGET:-14.0}"
 
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 script_path="$script_dir/build.sh"
-output_dir="${OUTPUT_DIR:-$script_dir/dist/macos-arm64}"
+plugin_root="$(cd -- "$script_dir/../.." && pwd -P)"
+output_parent="$plugin_root/bin/ImageMagick"
+output_dir="${OUTPUT_DIR:-$output_parent/macos-arm64}"
+archive_path="${ARCHIVE_PATH:-$output_parent/ImageMagick-macos-arm64.tar.gz}"
 runner_temp="${RUNNER_TEMP:-${TMPDIR:-/tmp}}"
-diagnostics_dir="${IMAGEMAGICK_DIAGNOSTICS_DIR:-$runner_temp/imagemagick-macos-arm64-experimental-logs}"
+diagnostics_dir="${IMAGEMAGICK_DIAGNOSTICS_DIR:-$runner_temp/imagemagick-macos-arm64-build-logs}"
 mkdir -p "$diagnostics_dir"
 
 # Autoconf's path expansion in ImageMagick 7.1.2-37 treats spaces in PREFIX
@@ -48,7 +51,7 @@ require_command() {
   command -v "$1" >/dev/null 2>&1 || fail "Required build command is missing: $1"
 }
 
-for command_name in curl tar shasum clang clang++ make cmake otool lipo sw_vers awk grep find cp mkdir mv du sysctl env sort; do
+for command_name in curl tar shasum clang clang++ make cmake otool lipo sw_vers awk grep find cp mkdir mv du sysctl env sort diff stat; do
   require_command "$command_name"
 done
 printf 'Build script: %s\n' "$script_path"
@@ -61,8 +64,11 @@ macos_version="$(sw_vers -productVersion)"
 macos_major="${macos_version%%.*}"
 (( macos_major >= 15 )) || fail "Build requires a macOS 15 or later runner; found $macos_version."
 
-mkdir -p "$build_dir" "$stage_dir" "$(dirname "$output_dir")"
+mkdir -p "$build_dir" "$stage_dir" "$(dirname "$output_dir")" "$(dirname "$archive_path")"
 output_dir="$(cd "$(dirname "$output_dir")" && pwd -P)/$(basename "$output_dir")"
+archive_path="$(cd "$(dirname "$archive_path")" && pwd -P)/$(basename "$archive_path")"
+[[ ! -e "$output_dir" ]] || fail "Output directory already exists; remove it before building: $output_dir"
+[[ ! -e "$archive_path" ]] || fail "Output archive already exists; remove it before building: $archive_path"
 
 im_archive="$work_dir/ImageMagick-$IM_VERSION.tar.xz"
 jpeg_archive="$work_dir/libjpeg-turbo-$JPEG_TURBO_VERSION.tar.gz"
@@ -249,10 +255,21 @@ cp "$im_source/LICENSE.md" "$distribution/LICENSE-ImageMagick"
 if [[ -f "$jpeg_source/LICENSE.md" ]]; then
   cp "$jpeg_source/LICENSE.md" "$distribution/LICENSE-libjpeg-turbo.md"
 elif [[ -f "$jpeg_source/LICENSE" ]]; then
-  cp "$jpeg_source/LICENSE" "$distribution/LICENSE-libjpeg-turbo"
+  cp "$jpeg_source/LICENSE" "$distribution/LICENSE-libjpeg-turbo.md"
 else
   fail "Could not find a libjpeg-turbo license file at $jpeg_source/LICENSE.md or $jpeg_source/LICENSE"
 fi
+[[ -s "$jpeg_source/README.ijg" ]] \
+  || fail "libjpeg-turbo IJG notice file is missing: $jpeg_source/README.ijg"
+cp "$jpeg_source/README.ijg" "$distribution/README.ijg"
+cat > "$distribution/NOTICE.txt" <<EOF
+Focus-Points ImageMagick macOS ARM64 distribution
+
+ImageMagick $IM_VERSION license: LICENSE-ImageMagick
+libjpeg-turbo $JPEG_TURBO_VERSION license: LICENSE-libjpeg-turbo.md
+
+This software is based in part on the work of the Independent JPEG Group.
+EOF
 cp "$im_source/config/sRGB.icm" "$distribution/share-ImageMagick-7/sRGB.icm"
 
 # Put configuration/resource folders in the standard relative layout expected
@@ -281,6 +298,14 @@ for locale_file in english.xml francais.xml locale.xml; do
 done
 [[ -s "$distribution/share/ImageMagick-7/sRGB.icm" ]] \
   || fail "Staged sRGB profile missing: $distribution/share/ImageMagick-7/sRGB.icm"
+[[ -s "$distribution/LICENSE-ImageMagick" ]] \
+  || fail "Staged ImageMagick license missing: $distribution/LICENSE-ImageMagick"
+[[ -s "$distribution/LICENSE-libjpeg-turbo.md" ]] \
+  || fail "Staged libjpeg-turbo license missing: $distribution/LICENSE-libjpeg-turbo.md"
+[[ -s "$distribution/README.ijg" ]] \
+  || fail "Staged IJG notice file missing: $distribution/README.ijg"
+[[ -s "$distribution/NOTICE.txt" ]] \
+  || fail "Staged third-party notice missing: $distribution/NOTICE.txt"
 
 run_smoke_tests() {
   local root="$1"
@@ -405,12 +430,55 @@ mkdir -p "$(dirname "$relocated")"
 cp -R "$distribution" "$relocated"
 run_smoke_tests "$relocated" "$stage_dir/relocated test run"
 
-if [[ -e "$output_dir" ]]; then
-  fail "Output directory already exists; choose a fresh OUTPUT_DIR: $output_dir"
-fi
-mkdir -p "$(dirname "$output_dir")"
 cp -R "$distribution" "$output_dir"
-printf 'Experimental distribution staged at: %s\n' "$output_dir"
+printf 'Production distribution staged at: %s\n' "$output_dir"
 du -sh "$output_dir"
 du -h "$output_dir/bin/magick"
 find "$output_dir" -type f -print | sort
+
+COPYFILE_DISABLE=1 tar -czf "$archive_path" -C "$(dirname "$output_dir")" "$(basename "$output_dir")"
+[[ -s "$archive_path" ]] || fail "Distribution archive was not created: $archive_path"
+archive_listing="$(tar -tzf "$archive_path")"
+printf 'Complete distribution archive listing (%s):\n%s\n' "$archive_path" "$archive_listing"
+while IFS= read -r archive_member; do
+  case "$archive_member" in
+    macos-arm64|macos-arm64/*) ;;
+    *) fail "Unexpected path in distribution archive: $archive_member" ;;
+  esac
+  case "/$archive_member/" in
+    */../*|*/./*) fail "Unsafe path in distribution archive: $archive_member" ;;
+  esac
+done <<<"$archive_listing"
+for required_member in \
+    macos-arm64/bin/magick \
+    macos-arm64/etc/ImageMagick-7/policy.xml \
+    macos-arm64/share/ImageMagick-7/configure.xml \
+    macos-arm64/LICENSE-ImageMagick \
+    macos-arm64/LICENSE-libjpeg-turbo.md \
+    macos-arm64/README.ijg \
+    macos-arm64/NOTICE.txt; do
+  grep -Fxq "$required_member" <<<"$archive_listing" \
+    || fail "Distribution archive is missing required path: $required_member"
+done
+
+archive_extract="$stage_dir/archive extraction"
+mkdir -p "$archive_extract"
+tar -xzf "$archive_path" -C "$archive_extract"
+archive_output="$archive_extract/macos-arm64"
+[[ -d "$archive_output" ]] \
+  || fail "Extracted archive is missing its macos-arm64 root: $archive_output"
+diff -r "$output_dir" "$archive_output" \
+  || fail "Extracted archive contents differ from the staged distribution."
+[[ -x "$output_dir/bin/magick" ]] \
+  || fail "Staged ImageMagick executable is not executable: $output_dir/bin/magick"
+[[ -x "$archive_output/bin/magick" ]] \
+  || fail "Extracted ImageMagick executable is not executable: $archive_output/bin/magick"
+staged_mode="$(stat -f '%Lp' "$output_dir/bin/magick")"
+archive_mode="$(stat -f '%Lp' "$archive_output/bin/magick")"
+printf 'ImageMagick executable mode: staged=%s archive=%s\n' "$staged_mode" "$archive_mode"
+[[ "$staged_mode" == "$archive_mode" ]] \
+  || fail "Archive extraction changed the ImageMagick executable mode."
+run_smoke_tests "$archive_output" "$stage_dir/archive test run"
+
+printf 'Production ImageMagick archive verified: %s\n' "$archive_path"
+du -h "$archive_path"

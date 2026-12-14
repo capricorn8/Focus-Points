@@ -6,3 +6,7 @@ docqa.*
 Release Notes.md
 # Generated standalone processor distributions
 focuspoints.lrplugin/bin/FocusMaskProcessor/
+# Generated macOS ImageMagick distribution and archive (keep the Windows
+# ImageMagick resources in the parent directory tracked).
+focuspoints.lrplugin/bin/ImageMagick/macos-arm64/
+focuspoints.lrplugin/bin/ImageMagick/ImageMagick-macos-arm64.tar.gz
