@@ -17,8 +17,6 @@ output_dir="${OUTPUT_DIR:-$script_dir/dist/macos-arm64}"
 runner_temp="${RUNNER_TEMP:-${TMPDIR:-/tmp}}"
 diagnostics_dir="${IMAGEMAGICK_DIAGNOSTICS_DIR:-$runner_temp/imagemagick-macos-arm64-experimental-logs}"
 mkdir -p "$diagnostics_dir"
-printf 'Build script: %s\n' "$script_path"
-printf 'Build script SHA-256: %s\n' "$(shasum -a 256 "$script_path" | awk '{ print $1 }')"
 
 # Autoconf's path expansion in ImageMagick 7.1.2-37 treats spaces in PREFIX
 # paths as shell token separators. Keep all source/build/install paths simple;
@@ -53,6 +51,8 @@ require_command() {
 for command_name in curl tar shasum clang clang++ make cmake otool lipo sw_vers awk grep find cp mkdir mv du sysctl env sort; do
   require_command "$command_name"
 done
+printf 'Build script: %s\n' "$script_path"
+printf 'Build script SHA-256: %s\n' "$(shasum -a 256 "$script_path" | awk '{ print $1 }')"
 
 [[ "$(uname -s)" == "Darwin" ]] || fail "This build must run on macOS."
 [[ "$(uname -m)" == "arm64" ]] || fail "This build supports Apple Silicon ARM64 only."
@@ -241,7 +241,6 @@ printf '  %s -> %s\n' "$im_source/config/sRGB.icm" "$distribution/share/ImageMag
 
 printf 'Staging executable: %s -> %s\n' \
   "$install_prefix/bin/magick" "$distribution/bin/magick"
-
 mkdir -p "$distribution/bin"
 cp -p "$install_prefix/bin/magick" "$distribution/bin/magick"
 cp -R "$install_prefix/etc/ImageMagick-7" "$distribution/etc-ImageMagick-7"
@@ -319,45 +318,85 @@ EOF
   "$magick" -script "$script_file"
   [[ -s "$output_image" ]] \
     || fail "ImageMagick did not write the drawn JPEG output at expected path: $output_image"
+  local source_format
+  source_format="$("$magick" identify -format '%m' "$source_image")"
+  [[ "$source_format" == "JPEG" ]] \
+    || fail "Expected the test input to be JPEG; ImageMagick identified $source_image as $source_format"
   local dimensions
-  dimensions="$("$magick" identify -format '%wx%h' "$output_image")"
-  [[ "$dimensions" == "600x400" ]] || fail "Expected 600x400 aspect-preserving resize; got $dimensions."
+  dimensions="$("$magick" identify -format '%m %wx%h' "$output_image")"
+  [[ "$dimensions" == "JPEG 600x400" ]] \
+    || fail "Expected JPEG 600x400 output after reading and processing the input; got $dimensions"
 
-  "$magick" -list format | awk '$1 ~ /^JPEG[*]?$/ && $3 ~ /^rw-/ { found=1 } END { exit !found }' \
-    || fail "JPEG read/write format support is missing."
+  local format_output
+  if ! format_output="$("$magick" -list format 2>&1)"; then
+    printf 'Complete ImageMagick format list (%s):\n%s\n' "$magick" "$format_output"
+    fail "ImageMagick -list format failed; see command output above."
+  fi
+  printf 'Complete ImageMagick format list (%s):\n%s\n' "$magick" "$format_output"
+  awk '
+    {
+      has_jpeg=0
+      has_read_write=0
+      # Format and module identifiers occupy the first two columns; the mode
+      # is column two when no module is listed, otherwise column three.
+      for (i=1; i<=2 && i<=NF; i++) {
+        token=toupper($i)
+        if (token ~ /^JPEG[*]?$/) has_jpeg=1
+      }
+      for (i=2; i<=3 && i<=NF; i++) {
+        token=toupper($i)
+        if (token ~ /^RW[-+]?$/) has_read_write=1
+      }
+      if (has_jpeg && has_read_write) found=1
+    }
+    END { exit !found }
+  ' <<<"$format_output" \
+    || fail "JPEG format list lacks a JPEG identifier with read/write capability; inspect the complete format list above."
+
   local configure_output
   mkdir -p "$test_dir/isolated home"
-  configure_output="$(env -u MAGICK_HOME -u MAGICK_CONFIGURE_PATH \
-    -u XDG_CONFIG_HOME "HOME=$test_dir/isolated home" \
-    "$magick" -list configure)"
-  awk '$1 == "PREFIX" { found=1 } END { exit !found }' <<<"$configure_output" \
-    || fail "ImageMagick did not load staged configure.xml: $root/share/ImageMagick-7/configure.xml"
-  printf 'JPEG read/write, vector drawing, configure resource, path-with-spaces and resize test passed (%s).\n' "$dimensions"
+  if ! configure_output="$(env -u MAGICK_HOME -u MAGICK_CONFIGURE_PATH \
+      -u XDG_CONFIG_HOME "HOME=$test_dir/isolated home" \
+      "$magick" -list configure 2>&1)"; then
+    printf 'ImageMagick configuration discovery output (%s):\n%s\n' "$magick" "$configure_output"
+    fail "ImageMagick -list configure failed; see command output above."
+  fi
+  printf 'ImageMagick configuration discovery output (%s):\n%s\n' "$magick" "$configure_output"
+  grep -Fq "$root/share/ImageMagick-7/configure.xml" <<<"$configure_output" \
+    || fail "ImageMagick did not discover the staged configuration file: $root/share/ImageMagick-7/configure.xml"
+  printf 'JPEG read/write, vector drawing, path-with-spaces and resize test passed (%s).\n' "$dimensions"
 }
 
-# Hide the original install tree before testing so no test can pass by reading
-# a resource from the build/install prefix instead of the staged distribution.
+# Hide the original install tree before runtime checks. This ensures resource
+# discovery can only succeed through the staged distribution, including after
+# that distribution is relocated to a path containing spaces.
 mv "$install_prefix" "$work_dir/imagemagick-install-hidden"
 run_smoke_tests "$distribution" "$stage_dir/original test run"
 
-architecture_info="$(lipo -info "$distribution/bin/magick")"
-printf '%s\n' "$architecture_info"
-grep -q 'arm64' <<<"$architecture_info" || fail "Staged binary is not ARM64."
-if grep -q 'x86_64' <<<"$architecture_info"; then
-  fail "Staged binary is not ARM64-only."
-fi
+architecture_info="$(lipo -archs "$distribution/bin/magick")"
+printf 'Mach-O architectures:\n%s\n' "$architecture_info"
+awk 'NF == 1 && $1 == "arm64" { found=1 } END { exit !found }' <<<"$architecture_info" \
+  || fail "Expected an ARM64-only executable; lipo reported: $architecture_info"
 
 deployment_info="$(otool -l "$distribution/bin/magick")"
-deployment_target="$(awk '/LC_BUILD_VERSION/ { found=1; next } found && /minos/ { print $2; exit }' <<<"$deployment_info")"
-[[ -n "$deployment_target" ]] || fail "Could not read the Mach-O deployment target."
-printf 'Mach-O minimum macOS version: %s\n' "$deployment_target"
+printf 'Mach-O load commands (otool -l):\n%s\n' "$deployment_info"
+deployment_target="$(awk '
+  $1 == "cmd" && $2 == "LC_BUILD_VERSION" { build_version=1; legacy_version=0; next }
+  $1 == "cmd" && $2 == "LC_VERSION_MIN_MACOSX" { legacy_version=1; build_version=0; next }
+  build_version && $1 == "minos" { print $2; exit }
+  legacy_version && $1 == "version" { print $2; exit }
+' <<<"$deployment_info")"
+[[ -n "$deployment_target" ]] \
+  || fail "Could not read a macOS deployment target from otool output shown above."
+printf 'Mach-O minimum macOS version parsed from otool output: %s\n' "$deployment_target"
 [[ "$deployment_target" == "$MIN_MACOS_VERSION" ]] \
   || fail "Expected deployment target $MIN_MACOS_VERSION; got $deployment_target."
 
 linked_libraries="$(otool -L "$distribution/bin/magick")"
-printf '%s\n' "$linked_libraries"
-unexpected_libraries="$(awk 'NR > 1 && $1 !~ /^\/System\/Library\// && $1 !~ /^\/usr\/lib\//' <<<"$linked_libraries")"
-[[ -z "$unexpected_libraries" ]] || fail "Found a non-system runtime library dependency."
+printf 'Mach-O linked libraries (otool -L):\n%s\n' "$linked_libraries"
+unexpected_libraries="$(awk 'NR > 1 && $1 !~ /^\/System\/Library\// && $1 !~ /^\/System\/Volumes\/Preboot\/Cryptexes\/OS\/System\/Library\// && $1 !~ /^\/usr\/lib\//' <<<"$linked_libraries")"
+[[ -z "$unexpected_libraries" ]] \
+  || fail "Found non-system runtime library dependencies in the otool output shown above:\n$unexpected_libraries"
 
 # Relocate the staged tree into another path containing spaces and rerun the
 # actual processing test to catch hard-coded build/install paths.
