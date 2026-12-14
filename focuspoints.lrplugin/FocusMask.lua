@@ -1674,7 +1674,9 @@ function FocusMask.showDialog(photo)
       local statusInfo = f:static_text {
         bind_to_object = properties,
         title = LrView.bind { key = "statusText", object = properties },
---      width = 200,
+        -- Bound this dynamic text so a long AF status cannot enlarge the
+        -- accessory row beyond the width accounted for by dialog sizing.
+        width = 200,
         fill_horizontal = 0,
         truncation = "tail",
         text_color = LrColor("red"),
