@@ -172,8 +172,9 @@ COMPOSITE_PATHS=(
   "$SMOKE_ROOT/composite-green.png"
   "$SMOKE_ROOT/composite-red.png"
   "$SMOKE_ROOT/composite-yellow.png"
-  "$SMOKE_ROOT/composite-blue.png"
+  "$SMOKE_ROOT/composite-cyan.png"
   "$SMOKE_ROOT/composite-magenta.png"
+  "$SMOKE_ROOT/composite-white.png"
 )
 "$PROCESSOR" composite "$SOURCE_IMAGE" "$MASK_ALPHA" Max 0.4 "${COMPOSITE_PATHS[@]}"
 for composite_path in "${COMPOSITE_PATHS[@]}"; do
