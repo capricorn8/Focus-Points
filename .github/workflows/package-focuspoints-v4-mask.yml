@@ -12,6 +12,10 @@ on:
         description: Successful macOS ARM64 processor build run ID
         required: true
         type: string
+      imagemagick_run_id:
+        description: Successful macOS ARM64 ImageMagick build run ID
+        required: true
+        type: string
 
 permissions:
   actions: read
@@ -23,27 +27,33 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 60
     steps:
-      - name: Validate source workflow runs and artifacts
+      - name: Validate source workflow runs, artifacts, and build inputs
         id: source
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPOSITORY: ${{ github.repository }}
           WORKFLOW_REF: ${{ github.ref_name }}
+          PACKAGE_SHA: ${{ github.sha }}
           WINDOWS_RUN_ID: ${{ inputs.windows_run_id }}
           MACOS_RUN_ID: ${{ inputs.macos_run_id }}
+          IMAGEMAGICK_RUN_ID: ${{ inputs.imagemagick_run_id }}
         run: |
           python3 - <<'PY'
           import json
           import os
-          import sys
           import urllib.error
           import urllib.parse
           import urllib.request
 
           repository = os.environ["REPOSITORY"]
+          package_sha = os.environ["PACKAGE_SHA"]
+          if repository.casefold() != "capricorn8/focus-points":
+              raise SystemExit("Packaging is supported only in capricorn8/Focus-Points.")
           if os.environ["WORKFLOW_REF"] != "v4_mask":
               raise SystemExit("Run this packaging workflow from branch v4_mask.")
+          if not package_sha:
+              raise SystemExit("The packaging dispatch commit SHA is unavailable.")
 
           token = os.environ["GH_TOKEN"]
           api_root = "https://api.github.com/repos/" + repository
@@ -61,96 +71,142 @@ jobs:
                   with urllib.request.urlopen(request, timeout=30) as response:
                       return json.load(response)
               except urllib.error.HTTPError as error:
-                  raise SystemExit(
-                      "GitHub API request failed (HTTP {}): {}".format(
-                          error.code, path
-                      )
-                  )
+                  raise SystemExit("GitHub API request failed (HTTP {}): {}".format(error.code, path))
               except Exception as error:
-                  raise SystemExit(
-                      "Unable to read GitHub workflow metadata for {}: {}".format(
-                          path, error
-                      )
-                  )
+                  raise SystemExit("Unable to read GitHub metadata for {}: {}".format(path, error))
 
-          sources = (
-              ("WINDOWS_RUN_ID", "FocusMaskProcessor-windows-x86_64-windows2022"),
-              ("MACOS_RUN_ID", "FocusMaskProcessor-macos-arm64-macos15"),
+          components = (
+              {
+                  "key": "WINDOWS",
+                  "run_env": "WINDOWS_RUN_ID",
+                  "artifact": "FocusMaskProcessor-windows-x86_64-windows2022",
+                  "workflow": ".github/workflows/build-focusmask-windows-x86_64.yml",
+                  "inputs": (
+                      "focuspoints.lrplugin/FocusMaskResize.py",
+                      "focuspoints.lrplugin/build/windows-x86_64/build.ps1",
+                      "focuspoints.lrplugin/build/windows-x86_64/requirements.lock",
+                      ".github/workflows/build-focusmask-windows-x86_64.yml",
+                      "focuspoints.lrplugin/assets/imgs/corner/red/normal_fat_0.png",
+                      "focuspoints.lrplugin/assets/imgs/corner/blue/normal_90.png",
+                      "focuspoints.lrplugin/assets/imgs/center/green/normal.png",
+                      "focuspoints.lrplugin/assets/imgs/corner/yellow/normal_270.png",
+                      "focuspoints.lrplugin/assets/imgs/corner/grey/normal_0.png",
+                  ),
+              },
+              {
+                  "key": "MACOS",
+                  "run_env": "MACOS_RUN_ID",
+                  "artifact": "FocusMaskProcessor-macos-arm64-macos15",
+                  "workflow": ".github/workflows/build-focusmask-macos-arm64.yml",
+                  "inputs": (
+                      "focuspoints.lrplugin/FocusMaskResize.py",
+                      "focuspoints.lrplugin/build/macos-arm64/build.sh",
+                      "focuspoints.lrplugin/build/macos-arm64/requirements.lock",
+                      ".github/workflows/build-focusmask-macos-arm64.yml",
+                      "focuspoints.lrplugin/assets/imgs/corner/red/normal_fat_0.png",
+                      "focuspoints.lrplugin/assets/imgs/corner/blue/normal_90.png",
+                      "focuspoints.lrplugin/assets/imgs/center/green/normal.png",
+                      "focuspoints.lrplugin/assets/imgs/corner/yellow/normal_270.png",
+                      "focuspoints.lrplugin/assets/imgs/corner/grey/normal_0.png",
+                  ),
+              },
+              {
+                  "key": "IMAGEMAGICK",
+                  "run_env": "IMAGEMAGICK_RUN_ID",
+                  "artifact": "ImageMagick-macos-arm64-macos15",
+                  "workflow": ".github/workflows/build-imagemagick-macos-arm64.yml",
+                  "inputs": (
+                      "focuspoints.lrplugin/build/imagemagick-macos-arm64/build.sh",
+                      ".github/workflows/build-imagemagick-macos-arm64.yml",
+                  ),
+              },
           )
-          checked_runs = []
-          for variable, artifact_name in sources:
-              run_id = os.environ[variable].strip()
-              if not run_id.isdigit() or int(run_id) <= 0:
-                  raise SystemExit("{} must be a positive numeric run ID.".format(variable))
 
+          def content_blob(path, revision):
+              encoded = urllib.parse.quote(path, safe="/")
+              ref = urllib.parse.quote(revision, safe="")
+              try:
+                  response = api_get("/contents/{}?ref={}".format(encoded, ref))
+              except SystemExit as error:
+                  raise SystemExit("Cannot verify build input {} at {}: {}".format(path, revision, error))
+              if response.get("type") != "file" or not response.get("sha"):
+                  raise SystemExit("Build input is missing or not a file at {}: {}".format(revision, path))
+              return response["sha"]
+
+          summaries = []
+          for component in components:
+              run_id = os.environ[component["run_env"]].strip()
+              if not run_id.isdigit() or int(run_id) <= 0:
+                  raise SystemExit("{} must be a positive numeric run ID.".format(component["run_env"]))
               run = api_get("/actions/runs/" + run_id)
               run_repository = (run.get("repository") or {}).get("full_name", "")
               head_repository = (run.get("head_repository") or {}).get("full_name", "")
-              if run_repository.casefold() != repository.casefold():
-                  raise SystemExit(
-                      "Run {} belongs to {}, not {}.".format(
-                          run_id, run_repository or "an unknown repository", repository
-                      )
-                  )
-              if head_repository.casefold() != repository.casefold():
-                  raise SystemExit(
-                      "Run {} was not built from this repository's branch; head repository is '{}'.".format(
-                          run_id, head_repository or "unknown"
-                      )
-                  )
+              if run_repository.casefold() != repository.casefold() or head_repository.casefold() != repository.casefold():
+                  raise SystemExit("{} run {} does not belong to {} (run={}, head={}).".format(
+                      component["key"], run_id, repository, run_repository or "unknown", head_repository or "unknown"))
               if run.get("head_branch") != "v4_mask":
-                  raise SystemExit(
-                      "Run {} targets branch '{}', not v4_mask.".format(
-                          run_id, run.get("head_branch") or "unknown"
-                      )
-                  )
+                  raise SystemExit("{} run {} targets branch '{}', not v4_mask.".format(
+                      component["key"], run_id, run.get("head_branch") or "unknown"))
+              if run.get("path") != component["workflow"]:
+                  raise SystemExit("{} run {} used workflow '{}', expected '{}'.".format(
+                      component["key"], run_id, run.get("path") or "unknown", component["workflow"]))
+              if run.get("event") != "workflow_dispatch":
+                  raise SystemExit("{} run {} must be a manual workflow_dispatch run.".format(component["key"], run_id))
               if run.get("status") != "completed" or run.get("conclusion") != "success":
-                  raise SystemExit(
-                      "Run {} must have completed successfully (status={}, conclusion={}).".format(
-                          run_id, run.get("status"), run.get("conclusion")
-                      )
-                  )
+                  raise SystemExit("{} run {} must have completed successfully (status={}, conclusion={}).".format(
+                      component["key"], run_id, run.get("status"), run.get("conclusion")))
+              source_sha = run.get("head_sha", "")
+              if not source_sha:
+                  raise SystemExit("{} run {} has no source commit SHA.".format(component["key"], run_id))
 
-              artifact_query = urllib.parse.urlencode({"name": artifact_name, "per_page": 100})
-              artifact_response = api_get(
-                  "/actions/runs/{}/artifacts?{}".format(run_id, artifact_query)
-              )
-              artifacts = [
-                  item for item in artifact_response.get("artifacts", [])
-                  if item.get("name") == artifact_name
-              ]
-              if not artifacts:
-                  raise SystemExit(
-                      "Run {} does not contain the required artifact '{}'.".format(
-                          run_id, artifact_name
-                      )
-                  )
-              if any(item.get("expired") for item in artifacts):
-                  raise SystemExit(
-                      "The required artifact '{}' from run {} has expired.".format(
-                          artifact_name, run_id
-                      )
-                  )
+              query = urllib.parse.urlencode({"name": component["artifact"], "per_page": 100})
+              artifact_response = api_get("/actions/runs/{}/artifacts?{}".format(run_id, query))
+              matches = [item for item in artifact_response.get("artifacts", [])
+                         if item.get("name") == component["artifact"]]
+              if len(matches) != 1:
+                  raise SystemExit("{} run {} must contain exactly one '{}' artifact.".format(
+                      component["key"], run_id, component["artifact"]))
+              artifact = matches[0]
+              if artifact.get("expired") or not artifact.get("size_in_bytes", 0):
+                  raise SystemExit("{} artifact '{}' from run {} is expired or empty.".format(
+                      component["key"], component["artifact"], run_id))
 
-              checked_runs.append((run_id, run.get("head_sha", ""), artifact_name))
+              differences = []
+              for path in component["inputs"]:
+                  try:
+                      build_blob = content_blob(path, source_sha)
+                      package_blob = content_blob(path, package_sha)
+                  except SystemExit as error:
+                      differences.append("{} (could not compare: {})".format(path, error))
+                      continue
+                  if build_blob != package_blob:
+                      differences.append(path)
+              if differences:
+                  raise SystemExit("{} artifact from run {} is incompatible with package source {}. "
+                      "Rebuild this component; changed or unverifiable build inputs: {}".format(
+                          component["key"], run_id, package_sha, ", ".join(differences)))
 
-          windows, macos = checked_runs
-          if not windows[1] or windows[1] != macos[1]:
-              raise SystemExit(
-                  "Windows and macOS processor runs use different commit SHAs: {} vs {}.".format(
-                      windows[1] or "missing", macos[1] or "missing"
-                  )
-              )
+              summaries.append((component["key"], run_id, source_sha, component["artifact"],
+                                len(component["inputs"])))
 
+          print("Plugin/package source commit: {}".format(package_sha))
+          for key, run_id, source_sha, artifact, count in summaries:
+              print("{} compatibility: PASS; run {}; source commit {}; artifact {}; {} build inputs matched.".format(
+                  key, run_id, source_sha, artifact, count))
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
-              output.write("source_sha={}\n".format(windows[1]))
-          print("Validated both successful v4_mask runs at commit {}.".format(windows[1]))
+              output.write("package_sha={}\n".format(package_sha))
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+              summary.write("## V4 Mask package provenance\n\n")
+              summary.write("- Plugin/package source commit: `{}`\n".format(package_sha))
+              for key, run_id, source_sha, artifact, count in summaries:
+                  summary.write("- {}: run `{}`, source `{}`, artifact `{}`; **compatible** ({} inputs matched)\n".format(
+                      key, run_id, source_sha, artifact, count))
           PY
 
       - name: Check out the matching source commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ steps.source.outputs.source_sha }}
+          ref: ${{ steps.source.outputs.package_sha }}
 
       - name: Download Windows processor artifact
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -170,11 +226,21 @@ jobs:
           run-id: ${{ inputs.macos_run_id }}
           path: ${{ runner.temp }}/processor-artifacts/macos
 
+      - name: Download macOS ImageMagick artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ImageMagick-macos-arm64-macos15
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          repository: ${{ github.repository }}
+          run-id: ${{ inputs.imagemagick_run_id }}
+          path: ${{ runner.temp }}/processor-artifacts/imagemagick
+
       - name: Assemble, validate, and archive the plugin
         shell: bash
         env:
           WINDOWS_ARTIFACT_DIR: ${{ runner.temp }}/processor-artifacts/windows
           MACOS_ARTIFACT_DIR: ${{ runner.temp }}/processor-artifacts/macos
+          IMAGEMAGICK_ARTIFACT_DIR: ${{ runner.temp }}/processor-artifacts/imagemagick
         run: |
           python3 - <<'PY'
           import hashlib
@@ -189,6 +255,7 @@ jobs:
           source_plugin = workspace / "focuspoints.lrplugin"
           windows_artifact = Path(os.environ["WINDOWS_ARTIFACT_DIR"])
           macos_artifact = Path(os.environ["MACOS_ARTIFACT_DIR"])
+          imagemagick_artifact = Path(os.environ["IMAGEMAGICK_ARTIFACT_DIR"])
           package_work = Path(os.environ["RUNNER_TEMP"]) / "focuspoints-v4-mask-package"
           stage_parent = package_work / "stage"
           staged_plugin = stage_parent / "focuspoints.lrplugin"
@@ -271,6 +338,188 @@ jobs:
                           "macOS symlink resolves outside its onedir directory: {}".format(link))
               return len(links)
 
+          def copy_tracked_imagemagick_windows(source_root, destination_root):
+              tracked = subprocess.run(
+                  ["git", "ls-files", "-z", "--", "focuspoints.lrplugin/bin/ImageMagick"],
+                  cwd=workspace, check=True, stdout=subprocess.PIPE
+              ).stdout.split(b"\0")
+              paths = [item.decode("utf-8") for item in tracked if item]
+              require(paths, "Git contains no tracked Windows ImageMagick resources")
+              copied = []
+              for name in paths:
+                  relative = Path(name).relative_to("focuspoints.lrplugin/bin/ImageMagick")
+                  if relative.parts and relative.parts[0] == "macos-arm64":
+                      raise SystemExit("A generated macOS ImageMagick distribution is tracked unexpectedly: {}".format(name))
+                  source = workspace / name
+                  require(source.is_file(), "tracked Windows ImageMagick file is missing: {}".format(source))
+                  target = destination_root / relative
+                  target.parent.mkdir(parents=True, exist_ok=True)
+                  ditto(source, target)
+                  copied.append((relative.as_posix(), source, target))
+              return copied
+
+          def validate_and_extract_imagemagick_tar(artifact_root, destination_root):
+              archives = list(artifact_root.glob("ImageMagick-macos-arm64.tar.gz"))
+              require(len(archives) == 1,
+                      "ImageMagick artifact must contain exactly one ImageMagick-macos-arm64.tar.gz")
+              require({item.name for item in artifact_root.iterdir()} ==
+                      {"ImageMagick-macos-arm64.tar.gz"},
+                      "ImageMagick artifact contains unexpected files")
+              archive_path = archives[0]
+              with tarfile.open(archive_path, "r:gz") as tar:
+                  members = tar.getmembers()
+                  require(members, "ImageMagick distribution tar archive is empty")
+                  for member in members:
+                      name = PurePosixPath(member.name)
+                      require(not name.is_absolute() and ".." not in name.parts and name.parts,
+                              "unsafe path in ImageMagick archive: {}".format(member.name))
+                      require(name.parts[0] == "macos-arm64",
+                              "unexpected top-level path in ImageMagick archive: {}".format(member.name))
+                      if member.issym() or member.islnk():
+                          target = PurePosixPath(member.linkname)
+                          require(not target.is_absolute(),
+                                  "absolute link target in ImageMagick archive: {}".format(member.name))
+                          parts = list(name.parent.parts) if member.issym() else []
+                          for part in target.parts:
+                              if part in ("", "."):
+                                  continue
+                              if part == "..":
+                                  require(len(parts) > 1,
+                                          "link escapes ImageMagick archive root: {}".format(member.name))
+                                  parts.pop()
+                              else:
+                                  parts.append(part)
+                          require(parts and parts[0] == "macos-arm64",
+                                  "link escapes ImageMagick distribution: {}".format(member.name))
+              destination_root.mkdir(parents=True, exist_ok=True)
+              subprocess.run(["/usr/bin/tar", "-xzf", str(archive_path), "-C", str(destination_root)], check=True)
+              return destination_root / "macos-arm64"
+
+          def check_magick_symlinks(root):
+              root = Path(root).resolve()
+              entries = inventory(root)
+              for relative, item in entries.items():
+                  if item[0] != "symlink":
+                      continue
+                  link = root / relative
+                  try:
+                      resolved = link.resolve(strict=True)
+                  except (OSError, RuntimeError) as error:
+                      raise SystemExit("Broken or cyclic ImageMagick symlink {}: {}".format(link, error))
+                  require(resolved == root or root in resolved.parents,
+                          "ImageMagick symlink resolves outside its distribution: {}".format(link))
+              return sum(1 for item in entries.values() if item[0] == "symlink")
+
+          def run_magick_smoke_tests(root, label):
+              import shlex
+              root = Path(root).resolve()
+              executable = root / "bin/magick"
+              require(executable.is_file() and os.access(executable, os.X_OK),
+                      "{} ImageMagick executable is missing or not executable: {}".format(label, executable))
+              test_root = package_work / ("ImageMagick test " + label + " 'quote' \\ café ;$[]")
+              test_root.mkdir(parents=True, exist_ok=True)
+              source = test_root / "input photo 'quoted' \\ café ;$.jpg"
+              output = test_root / "drawn resized output 'quoted' \\ café ;$.jpg"
+              script = test_root / "plugin drawing commands 'quoted' \\ café ;$.mgk"
+
+              def command(args, shell=False, env=None):
+                  if shell:
+                      cmd = "exec " + shlex.quote(str(executable)) + " -script " + shlex.quote(str(script))
+                      result = subprocess.run(["/bin/sh", "-c", cmd], cwd=test_root, env=env,
+                                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                  else:
+                      result = subprocess.run([str(executable)] + [str(arg) for arg in args], cwd=test_root,
+                                              env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                  print("{} command output (exit {}):\n{}".format(label, result.returncode, result.stdout))
+                  require(result.returncode == 0,
+                          "{} ImageMagick command failed: {}".format(label, result.stdout.strip()))
+                  return result.stdout
+
+              version = command(["-version"])
+              require(re.search(r"^Version: ImageMagick 7\.1\.2-37 Q16\b", version, re.MULTILINE),
+                      "{} ImageMagick is not version 7.1.2-37 Q16".format(label))
+              require("OpenMP" not in version,
+                      "{} ImageMagick unexpectedly includes OpenMP".format(label))
+
+              command(["-size", "1200x800", "xc:white", "-fill", "#245070",
+                       "-draw", "rectangle 40,40 1160,760", "-quality", "88", str(source)])
+              require(source.is_file() and source.stat().st_size > 0,
+                      "{} ImageMagick failed to create JPEG: {}".format(label, source))
+
+              def magick_script_quote(value):
+                  return "'" + str(value).replace("'", "'\\''") + "'"
+
+              script.write_text(
+                  "-read " + magick_script_quote(source) + "\n"
+                  "-resize 600x600\n"
+                  "-fill none\n"
+                  "-stroke red -fill red -draw \"circle 100,100 103,100\" -fill none\n"
+                  "-strokewidth 2 -stroke yellow -draw \"roundRectangle 160,80 320,220 1,1\"\n"
+                  "-strokewidth 2 -stroke blue -draw \"polyline 450,80 420,85 415,125 445,120 450,80\"\n"
+                  "-quality 85\n"
+                  "-write " + magick_script_quote(output) + "\n",
+                  encoding="utf-8",
+              )
+              command([], shell=True)
+              require(output.is_file() and output.stat().st_size > 0,
+                      "{} ImageMagick script did not create its JPEG output: {}".format(label, output))
+              dimensions = command(["identify", "-format", "%m %wx%h", str(output)])
+              require(dimensions == "JPEG 600x400",
+                      "{} ImageMagick resize produced unexpected output: {}".format(label, dimensions))
+
+              configure_env = os.environ.copy()
+              for key in ("MAGICK_HOME", "MAGICK_CONFIGURE_PATH", "XDG_CONFIG_HOME"):
+                  configure_env.pop(key, None)
+              isolated_home = test_root / "isolated home"
+              isolated_home.mkdir(exist_ok=True)
+              configure_env["HOME"] = str(isolated_home)
+              configure = command(["-list", "configure"], env=configure_env)
+              expected_config = str(root / "share/ImageMagick-7/configure.xml")
+              require(expected_config in configure,
+                      "{} ImageMagick did not discover relocated configuration {}".format(label, expected_config))
+
+              formats = command(["-list", "format"])
+              jpeg_rows = [line for line in formats.splitlines()
+                           if re.match(r"^\s*JPEG\*?\s", line, re.IGNORECASE)]
+              print("{} JPEG format rows:\n{}".format(label, "\n".join(jpeg_rows)))
+              require(any(re.search(r"(?:^|\s)RW[-+]?\s", row, re.IGNORECASE) for row in jpeg_rows),
+                      "{} ImageMagick format list does not report JPEG read/write".format(label))
+
+              print("{} ImageMagick smoke tests passed; {}".format(label, dimensions))
+
+          def validate_magick_binary(root, label):
+              root = Path(root).resolve()
+              executable = root / "bin/magick"
+              require(executable.is_file(), "{} ImageMagick executable is missing: {}".format(label, executable))
+              arch = subprocess.run(["lipo", "-archs", str(executable)], check=True,
+                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True).stdout.strip()
+              print("{} ImageMagick architecture: {}".format(label, arch))
+              require(arch == "arm64", "{} ImageMagick is not ARM64-only: {}".format(label, arch))
+              load_commands = subprocess.run(["otool", "-l", str(executable)], check=True,
+                                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True).stdout
+              print("{} ImageMagick otool -l output:\n{}".format(label, load_commands))
+              deployment = re.search(r"(?m)^\s*minos\s+(\S+)", load_commands)
+              require(deployment and deployment.group(1) == "14.0",
+                      "{} ImageMagick expected deployment target 14.0, got {}".format(
+                          label, deployment.group(1) if deployment else "unknown"))
+              linked = subprocess.run(["otool", "-L", str(executable)], check=True,
+                                      stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True).stdout
+              print("{} ImageMagick otool -L output:\n{}".format(label, linked))
+              non_system = []
+              for line in linked.splitlines()[1:]:
+                  path = line.strip().split(" (compatibility", 1)[0]
+                  if not path.startswith(("/System/Library/", "/System/Volumes/Preboot/Cryptexes/OS/System/Library/", "/usr/lib/")):
+                      non_system.append(path)
+              require(not non_system,
+                      "{} ImageMagick has non-system dynamic dependencies: {}".format(label, ", ".join(non_system)))
+              require((root / "etc/ImageMagick-7/policy.xml").is_file(),
+                      "{} ImageMagick configuration is missing: {}/etc/ImageMagick-7/policy.xml".format(label, root))
+              require((root / "share/ImageMagick-7/configure.xml").is_file(),
+                      "{} ImageMagick configuration is missing: {}/share/ImageMagick-7/configure.xml".format(label, root))
+              for notice in ("LICENSE-ImageMagick", "LICENSE-libjpeg-turbo.md", "README.ijg", "NOTICE.txt"):
+                  require((root / notice).is_file() and (root / notice).stat().st_size > 0,
+                          "{} ImageMagick notice is missing: {}/{}".format(label, root, notice))
+
           # Ensure the Windows artifact is the distribution root uploaded by its build workflow.
           windows_executable_source = windows_artifact / "FocusMaskProcessor.exe"
           windows_internal_source = windows_artifact / "_internal"
@@ -343,8 +592,15 @@ jobs:
           staged_bin.mkdir(parents=True, exist_ok=True)
           for filename in ("exiftool.exe",):
               ditto(source_plugin / "bin" / filename, staged_bin / filename)
-          for dirname in ("exiftool_files", "exiftool", "ImageMagick"):
+          for dirname in ("exiftool_files", "exiftool"):
               ditto(source_plugin / "bin" / dirname, staged_bin / dirname)
+
+          image_magick_root = staged_bin / "ImageMagick"
+          image_magick_root.mkdir(parents=True, exist_ok=True)
+          tracked_magick_files = copy_tracked_imagemagick_windows(source_plugin, image_magick_root)
+          staged_magick = validate_and_extract_imagemagick_tar(
+              imagemagick_artifact, image_magick_root
+          )
 
           def compare_source_resource(relative):
               compare_trees(source_plugin / relative, staged_plugin / relative)
@@ -352,7 +608,7 @@ jobs:
           # Confirm every source tree was copied completely.
           for relative in (
               "assets", "focus_points", "bin/exiftool_files", "bin/exiftool",
-              "bin/ImageMagick", "bin/FocusMaskProcessor/windows-x86_64",
+              "bin/FocusMaskProcessor/windows-x86_64",
           ):
               if relative == "bin/FocusMaskProcessor/windows-x86_64":
                   compare_trees(windows_artifact, staged_plugin / relative)
@@ -360,6 +616,13 @@ jobs:
                   compare_source_resource(relative)
           mac_info = compare_trees(mac_target, staged_plugin / "bin/FocusMaskProcessor/macos-arm64",
                                    check_execute_bits=True)
+          for relative, original, staged in tracked_magick_files:
+              require(inventory(original.parent).get(original.name) == inventory(staged.parent).get(staged.name),
+                      "tracked Windows ImageMagick resource changed while staging: {}".format(relative))
+          magick_symlink_count = check_magick_symlinks(staged_magick)
+          require(magick_symlink_count >= 0, "invalid ImageMagick symlink inventory")
+          validate_magick_binary(staged_magick, "staged")
+          run_magick_smoke_tests(staged_magick, "staged")
 
           # Enforce the package's exact top-level selection and required layouts.
           expected_root_files = {path.name for path in lua_sources}
@@ -406,6 +669,11 @@ jobs:
                   "macOS ExifTool lib directory is missing or empty")
           require((staged_bin / "ImageMagick/magick.exe").is_file(),
                   "Windows ImageMagick executable is missing")
+          require((staged_magick / "bin/magick").is_file(),
+                  "macOS ImageMagick executable is missing from its expected path")
+          require((staged_magick / "etc/ImageMagick-7").is_dir() and
+                  (staged_magick / "share/ImageMagick-7").is_dir(),
+                  "macOS ImageMagick configuration/resource directories are missing")
           require((staged_plugin / "assets").is_dir() and any((staged_plugin / "assets").iterdir()),
                   "assets directory is missing or empty")
           require((staged_plugin / "focus_points").is_dir() and any((staged_plugin / "focus_points").iterdir()),
@@ -429,6 +697,13 @@ jobs:
           extracted_symlinks = check_symlinks(extracted_plugin / "bin/FocusMaskProcessor/macos-arm64")
           require(extracted_symlinks == symlink_count,
                   "macOS symlink count changed after ZIP extraction")
+          extracted_magick = extracted_plugin / "bin/ImageMagick/macos-arm64"
+          extracted_magick_links = check_magick_symlinks(extracted_magick)
+          require(extracted_magick_links == magick_symlink_count,
+                  "ImageMagick symlink count changed after ZIP extraction")
+          compare_trees(staged_magick, extracted_magick, check_execute_bits=True)
+          validate_magick_binary(extracted_magick, "ZIP-extracted")
+          run_magick_smoke_tests(extracted_magick, "ZIP-extracted")
           require(os.access(extracted_plugin / "bin/FocusMaskProcessor/macos-arm64/FocusMaskProcessor", os.X_OK),
                   "macOS executable permission was lost in the ZIP")
           require(os.access(extracted_plugin / "bin/exiftool/exiftool", os.X_OK),

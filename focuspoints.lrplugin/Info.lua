@@ -69,7 +69,7 @@ return {
       -- custom additions:
       channel    = "prerelease",
       branch     = "v4_mask",
-      rawBaseUrl = "https://raw.githubusercontent.com/focuspointslrc/Focus-Points/",
+      rawBaseUrl = "https://raw.githubusercontent.com/capricorn8/Focus-Points/"
   },
 
   LrPluginInfoProvider = 'FocusPointsInfoProvider.lua',

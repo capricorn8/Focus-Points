@@ -49,6 +49,7 @@ local FocusMask             = require 'FocusMask'
 local GlobalDefs            = require 'GlobalDefs'
 local KeyboardLayout        = require 'KeyboardLayout'
 local Log                   = require 'Log'
+local PlatformUtils         = require 'PlatformUtils'
 local PointsRendererFactory = require 'PointsRendererFactory'
 local Straighten            = require 'Straighten'
 local Utf8                  = require 'Utf8'
@@ -338,8 +339,31 @@ local function showFocusPoint()
     -- Initialize logging, log system level information
     Log.initialize()
 
+    -- Resolve feature compatibility before the dialog controls are built.
+    -- PlatformUtils performs native macOS queries only from this async task.
+    local platformOk, platformError = LrTasks.pcall(PlatformUtils.initialize)
+    if not platformOk then
+      Log.logWarn('Platform', 'Unable to initialize platform detection: ' ..
+        tostring(platformError))
+    end
+
     -- To avoid nil pointer errors in case of "dirty" installation (copy new over old files)
     FocusPointPrefs.InitializePrefs(prefs)
+
+    -- ImageMagick availability is independent of Focus Mask availability. The
+    -- main viewer runs in an async task, so macOS platform detection is complete
+    -- before these controls and shortcuts are enabled.
+    local imageMagickAvailable, imageMagickUnavailableReason =
+      PlatformUtils.getImageMagickAvailability()
+    imageMagickAvailable = imageMagickAvailable == true
+    local imageMagickTooltip = imageMagickAvailable and "" or
+      (imageMagickUnavailableReason or "ImageMagick is unavailable.")
+    local displayModeAvailable, displayModeReason =
+      FocusPointPrefs.NormalizeDisplayMode(prefs)
+    if not displayModeAvailable then
+      Log.logWarn("Display", displayModeReason or
+        imageMagickUnavailableReason or "Using Direct View because ImageMagick is unavailable.")
+    end
 
     -- Set scale factor for sizing of dialog window
     if WIN_ENV then
@@ -406,6 +430,14 @@ local function showFocusPoint()
     local lastDisplayMode = prefs.displayMode
 
     local function displayModeAction(view)
+      if prefs.displayMode ~= FocusPointPrefs.displayModeDirect
+      and not imageMagickAvailable then
+        prefs.displayMode = FocusPointPrefs.displayModeDirect
+        lastDisplayMode = FocusPointPrefs.displayModeDirect
+        Log.logWarn("Display", imageMagickUnavailableReason or
+          "ImageMagick is unavailable; using Direct View.")
+        return
+      end
       if prefs.displayMode == lastDisplayMode then
         return
       end
@@ -572,14 +604,12 @@ local function showFocusPoint()
             displayModeAction(view)
           -- Display mode Preview
           elseif string.find(FocusPointPrefs.kbdShortcutsPreviewImage, char, 1, true)
-          and WIN_ENV then  -- @TODO: remove platform condition once ImageMagick is working on Mac as well
---        and MAC_ENV then  -- to test test MAC behaviour on WIN
+          and imageMagickAvailable then
             prefs.displayMode = FocusPointPrefs.displayModePreview
             displayModeAction(view)
           -- Display mode Export
           elseif string.find(FocusPointPrefs.kbdShortcutsExportImage, char, 1, true)
-          and WIN_ENV then -- @TODO: remove platform condition once ImageMagick is working on Mac as well
---        and MAC_ENV then  -- to test test MAC behaviour on WIN
+          and imageMagickAvailable then
             prefs.displayMode = FocusPointPrefs.displayModeExport
             displayModeAction(view)
           -- Open user manual
@@ -719,8 +749,8 @@ local function showFocusPoint()
           bind_to_object = prefs,
           value = bind("displayMode"),
           checked_value = FocusPointPrefs.displayModePreview,
-          enabled = WIN_ENV,   -- @TODO: remove platform condition once ImageMagick is working on Mac as well
---        enabled = MAC_ENV,   -- to test test MAC behaviour on WIN
+          enabled = imageMagickAvailable,
+          tooltip = imageMagickTooltip,
           action = displayModeAction
         },
 
@@ -735,8 +765,8 @@ local function showFocusPoint()
           bind_to_object = prefs,
           value = bind("displayMode"),
           checked_value = FocusPointPrefs.displayModeExport,
-          enabled = WIN_ENV,   -- @TODO: remove platform condition once ImageMagick is working on Mac as well
---        enabled = MAC_ENV,   -- to test test MAC behaviour on WIN
+          enabled = imageMagickAvailable,
+          tooltip = imageMagickTooltip,
           action = displayModeAction
         },
       }
@@ -1153,12 +1183,29 @@ local function showFocusPoint()
     local function focusMaskControl()
 --    if floatingDialog then return LrView.kIgnoredView end
       local f = LrView.osFactory()
+      local available, reason = PlatformUtils.getFocusMaskAvailability()
+      available = (available == true)
+      reason = reason or "Unable to determine platform compatibility."
       return f:push_button {
         title = "Focus Mask",
-        tooltip = "Open the Focus Mask dialog for this photo",
+        enabled = available,
+        tooltip = available and "Open the Focus Mask dialog for this photo" or reason,
         action = function()
           local photo = targetPhoto
           LrTasks.startAsyncTask(function()
+            local initializeOk, initializeError =
+              LrTasks.pcall(PlatformUtils.initialize)
+            local canOpen, unavailableReason = PlatformUtils.getFocusMaskAvailability()
+            if not initializeOk then
+              canOpen = false
+              unavailableReason = "Unable to determine platform compatibility. " ..
+                tostring(initializeError)
+            end
+            if canOpen ~= true then
+              LrDialogs.message("Focus Mask", unavailableReason or
+                "Unable to determine platform compatibility.")
+              return
+            end
             FocusMask.showDialog(photo)
           end)
         end,

@@ -43,6 +43,7 @@ local DefaultDelegates = require 'DefaultDelegates'
 local DefaultPointRenderer = require 'DefaultPointRenderer'
 local PointsRendererFactory = require 'PointsRendererFactory'
 local FocusPointPrefs = require 'FocusPointPrefs'
+local PlatformUtils = require 'PlatformUtils'
 
 -- Keep the manual sensitivity range and overlay opacity in sync with
 -- FocusMaskLab's sensitivity.py and mask.py reference behavior.
@@ -562,28 +563,10 @@ local function shellQuote(value)
 end
 
 local function runOpenCvProcessor(session, arguments, expectedOutput, operation)
-  local scriptPath = LrPathUtils.child(_PLUGIN.path, "FocusMaskResize.py")
-  local processorRoot = LrPathUtils.child(_PLUGIN.path, "bin")
-  processorRoot = LrPathUtils.child(processorRoot, "FocusMaskProcessor")
-  local bundledProcessor
-  if WIN_ENV then
-    bundledProcessor = LrPathUtils.child(processorRoot, "windows-x86_64")
-    bundledProcessor = LrPathUtils.child(bundledProcessor,
-      "FocusMaskProcessor.exe")
-  else
-    local architecture
-    if type(LrSystemInfo.architecture) == "function" then
-      local architectureOk, architectureValue = pcall(LrSystemInfo.architecture)
-      if architectureOk then architecture = architectureValue end
-    end
-    if architecture ~= "arm64" then
-      error("Focus Mask is unavailable on this Mac. This build supports " ..
-        "Apple Silicon (arm64) only; detected architecture: " ..
-        tostring(architecture or "unknown") .. ".")
-    end
-    bundledProcessor = LrPathUtils.child(processorRoot, "macos-arm64")
-    bundledProcessor = LrPathUtils.child(bundledProcessor,
-      "FocusMaskProcessor")
+  local available, unavailableReason, processor =
+    PlatformUtils.getFocusMaskAvailability()
+  if available ~= true then
+    error(unavailableReason or "Unable to determine platform compatibility.")
   end
   local stderrPath = LrPathUtils.child(session.tempPath,
     "focusmask-processor-error-" .. LrUUID.generateUUID() .. ".txt")
@@ -601,22 +584,22 @@ local function runOpenCvProcessor(session, arguments, expectedOutput, operation)
   end
 
   local command
-  if LrFileUtils.exists(bundledProcessor) then
+  if processor.kind == "bundled" then
     if WIN_ENV then
       command = string.format('""%s" %s 1> "%s" 2> "%s""',
-        bundledProcessor, quotedArguments(), stdoutPath, stderrPath)
+        processor.path, quotedArguments(), stdoutPath, stderrPath)
     else
       command = string.format("%s %s 1> %s 2> %s",
-        shellQuote(bundledProcessor), quotedArguments(), shellQuote(stdoutPath),
+        shellQuote(processor.path), quotedArguments(), shellQuote(stdoutPath),
         shellQuote(stderrPath))
     end
   elseif WIN_ENV then
     command = string.format(
       '""python" "%s" %s 1> "%s" 2> "%s""',
-      scriptPath, quotedArguments(), stdoutPath, stderrPath)
+      processor.path, quotedArguments(), stdoutPath, stderrPath)
   else
     command = string.format("%s %s %s 1> %s 2> %s",
-      shellQuote("python3"), shellQuote(scriptPath), quotedArguments(),
+      shellQuote("python3"), shellQuote(processor.path), quotedArguments(),
       shellQuote(stdoutPath), shellQuote(stderrPath))
   end
 
@@ -1054,6 +1037,20 @@ end
 function FocusMask.showDialog(photo)
   if not photo then
     return false, "A Lightroom photo object is required"
+  end
+
+  local initOk, initError = LrTasks.pcall(PlatformUtils.initialize)
+  if not initOk then
+    local reason = "Unable to determine platform compatibility."
+    Log.logWarn("FocusMask", reason .. " " .. tostring(initError))
+    LrDialogs.message("Focus Mask", reason)
+    return false, reason
+  end
+  local available, unavailableReason = PlatformUtils.getFocusMaskAvailability()
+  if not available then
+    Log.logInfo("FocusMask", "Focus Mask unavailable: " .. tostring(unavailableReason))
+    LrDialogs.message("Focus Mask", unavailableReason)
+    return false, unavailableReason
   end
 
   local session

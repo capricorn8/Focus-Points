@@ -41,6 +41,7 @@ local FocusPointPrefs  = require 'FocusPointPrefs'
 local GlobalDefs       = require 'GlobalDefs'
 local Log              = require 'Log'
 local MogrifyUtils     = require 'MogrifyUtils'
+local PlatformUtils    = require 'PlatformUtils'
 local Straighten       = require 'Straighten'
 local Utils            = require 'Utils'
 
@@ -57,7 +58,8 @@ local getShotOrientation, getUserRotationAndMirroring, prepareRendering, createP
 
   1. Populate focus points table using prepareRendering().
   2. Overlay control of focus point information onto the image
-     (use overlapping views on MAC or Mogrify tool on a disk image on WIN).
+     (use Lightroom overlapping views for Direct View, or a disk image and
+     ImageMagick for Preview Image and Export Image on supported platforms).
 
   Returns container to be passed to the dialog as part of the view hierarchy.
 ------------------------------------------------------------------------------]]
@@ -71,9 +73,13 @@ function DefaultPointRenderer.createPhotoView(photo, photoDisplayWidth, photoDis
 
   Log.logDebug("DefaultPointRenderer", "Create photo view: " .. photoDisplayWidth .. " x " .. photoDisplayHeight)
 
-  -- Rendering strategy depends on the operating system:
-  -- Windows uses a temporary disk image and ImageMagick, while macOS renders overlays directly in memory.
-  if WIN_ENV and not (prefs.displayMode == FocusPointPrefs.displayModeDirect) then
+  local imageMagickAvailable = PlatformUtils.getImageMagickAvailability()
+  local useDiskImage = prefs.displayMode ~= FocusPointPrefs.displayModeDirect
+    and imageMagickAvailable == true
+
+  -- Preview and Export modes use Lightroom's disk-image acquisition followed
+  -- by the bundled ImageMagick renderer on both Windows and supported macOS.
+  if useDiskImage then
 
     -- Create a temporary image file. The image is obtained either from Lightroom's preview system or
     -- via Export fallback, then ImageMagick draws the focus point overlays onto that file.
@@ -111,7 +117,9 @@ function DefaultPointRenderer.createPhotoView(photo, photoDisplayWidth, photoDis
     end
 
   else
-    -- On macOS, we can use the fast, in-memory "Direct" mode
+    -- Direct View uses Lightroom's in-memory image and overlay renderer.
+    -- This also remains the safe fallback if an unsupported stored mode reaches
+    -- the renderer despite the UI and preference normalization checks.
     DefaultPointRenderer.imageSource = FocusPointPrefs.displayModeDirect
     -- create base view, i.e. only the image
     local imageView = f:catalog_photo {
@@ -245,9 +253,9 @@ end
 ------------------------------------------------------------------------------]]
 function DefaultPointRenderer.cleanup()
   LrTasks.yield()
-  if WIN_ENV then
-    MogrifyUtils.cleanup()
-  end
+  -- Preview/Export images are temporary on both platforms. Direct View leaves
+  -- no Mogrify image behind, so the cleanup helper safely handles an empty path.
+  MogrifyUtils.cleanup()
 end
 
 --[[----------------------------------------------------------------------------

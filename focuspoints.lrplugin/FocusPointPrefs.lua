@@ -43,6 +43,7 @@ local LrView          = import  'LrView'
 local Info            = require 'Info'
 local KeyboardLayout  = require 'KeyboardLayout'
 local Log             = require 'Log'
+local PlatformUtils   = require 'PlatformUtils'
 local Utils           = require 'Utils'
 
 -- Important plugin definitions and settings -----------------------------------
@@ -183,6 +184,10 @@ local isUpdateAvailable
 local displayScaleFactor = 0.0
 local LR5 = (LrApplication.versionTable().major == 5)
 local bind = LrView.bind
+local FOCUS_MASK_UI_AVAILABLE_KEY = "_focusMaskUiAvailable"
+local FOCUS_MASK_UI_TOOLTIP_KEY = "_focusMaskUiTooltip"
+local IMAGEMAGICK_UI_AVAILABLE_KEY = "_imageMagickUiAvailable"
+local IMAGEMAGICK_UI_TOOLTIP_KEY = "_imageMagickUiTooltip"
 
 --[[----------------------------------------------------------------------------
   public void
@@ -241,8 +246,8 @@ function FocusPointPrefs.InitializePrefs(prefs)
     prefs.pluginWindowDisplay = PLUGIN_WINDOW_DISPLAY_AUTO
   end
 
-  -- OS dependent initialization: displayMode
-  -- required for V3 and for V4 as long as not all modes can be supported on both WIN and MAC
+  -- Keep the established platform defaults: Preview on Windows and Direct on
+  -- macOS. Preview/Export preferences are validated after platform detection.
   if not prefs.displayMode or (Info.VERSION.major == 3) then
     if WIN_ENV then
       prefs.displayMode = FocusPointPrefs.displayModePreview
@@ -251,11 +256,30 @@ function FocusPointPrefs.InitializePrefs(prefs)
     end
   end
 
-  -- Just to be safe - there's no choice for MAC until Mogrify support is implemented on macOS)
-  if not WIN_ENV then
+  if prefs.displayMode ~= FocusPointPrefs.displayModePreview
+      and prefs.displayMode ~= FocusPointPrefs.displayModeExport
+      and prefs.displayMode ~= FocusPointPrefs.displayModeDirect then
     prefs.displayMode = FocusPointPrefs.displayModeDirect
   end
 
+end
+
+-- Called from the main Focus Point task after PlatformUtils has initialized.
+-- Direct View is always valid; Preview and Export require bundled ImageMagick.
+function FocusPointPrefs.NormalizeDisplayMode(prefs)
+  if prefs.displayMode == FocusPointPrefs.displayModeDirect then return true end
+  if prefs.displayMode ~= FocusPointPrefs.displayModePreview
+      and prefs.displayMode ~= FocusPointPrefs.displayModeExport then
+    prefs.displayMode = FocusPointPrefs.displayModeDirect
+    return false, "Unknown Display Mode; using Direct View."
+  end
+
+  local available, reason = PlatformUtils.getImageMagickAvailability()
+  if available ~= true then
+    prefs.displayMode = FocusPointPrefs.displayModeDirect
+    return false, reason or "ImageMagick is unavailable; using Direct View."
+  end
+  return true
 end
 
 --[[----------------------------------------------------------------------------
@@ -679,11 +703,51 @@ end
   This creates the bottom section of the dialogue box on the plugin settings page.
   This section contains the plugin-specific settings that the user can modify.
 ------------------------------------------------------------------------------]]
-function FocusPointPrefs.genSectionsForBottomOfDialog( f )
+function FocusPointPrefs.genSectionsForBottomOfDialog( f, propertyTable )
   local prefs = LrPrefs.prefsForPlugin( nil )
 
   -- Set the defaults
   FocusPointPrefs.InitializePrefs(prefs)
+
+  -- Display-mode rendering uses the bundled ImageMagick distribution on both
+  -- supported platforms. On macOS, resolve compatibility asynchronously and
+  -- bind the Plugin Manager controls so they update when detection completes.
+  local imageMagickAvailable, imageMagickUnavailableReason =
+    PlatformUtils.getImageMagickAvailability()
+  if imageMagickAvailable == nil then
+    propertyTable[IMAGEMAGICK_UI_AVAILABLE_KEY] = false
+    propertyTable[IMAGEMAGICK_UI_TOOLTIP_KEY] = "Checking platform compatibility..."
+    LrTasks.startAsyncTask(function()
+      local initializeOk, initializeError =
+        LrTasks.pcall(PlatformUtils.initialize)
+      local available, reason = PlatformUtils.getImageMagickAvailability()
+      if not initializeOk then
+        available = false
+        reason = "Unable to determine platform compatibility. " ..
+          tostring(initializeError)
+      end
+      propertyTable[IMAGEMAGICK_UI_AVAILABLE_KEY] = available == true
+      propertyTable[IMAGEMAGICK_UI_TOOLTIP_KEY] = available and "" or
+        (reason or "ImageMagick is unavailable.")
+    end)
+  else
+    propertyTable[IMAGEMAGICK_UI_AVAILABLE_KEY] = imageMagickAvailable == true
+    propertyTable[IMAGEMAGICK_UI_TOOLTIP_KEY] = imageMagickAvailable and "" or
+      (imageMagickUnavailableReason or "ImageMagick is unavailable.")
+  end
+
+  local function imageMagickAvailabilityBinding()
+    return bind {
+      key = IMAGEMAGICK_UI_AVAILABLE_KEY,
+      object = propertyTable,
+    }
+  end
+  local function imageMagickTooltipBinding()
+    return bind {
+      key = IMAGEMAGICK_UI_TOOLTIP_KEY,
+      object = propertyTable,
+    }
+  end
 
   -- Helper to link a setting to user manual explanation for quick help
   local function clickForHelp(url, text)
@@ -817,13 +881,14 @@ function FocusPointPrefs.genSectionsForBottomOfDialog( f )
       }
     end
     local function displayModeSetting()
-      if not WIN_ENV then return LrView.kIgnoredView end
       return f:row {
         bind_to_object = prefs,
         spacing = f:control_spacing(),
         f:popup_menu {
           title = "displayMode",
           value = bind("displayMode"),
+          enabled = imageMagickAvailabilityBinding(),
+          tooltip = imageMagickTooltipBinding(),
           width_in_chars = dropDownWidth,
           items = {
             { title = "Preview Image (Fast)",    value = FocusPointPrefs.displayModePreview  },
@@ -838,8 +903,9 @@ function FocusPointPrefs.genSectionsForBottomOfDialog( f )
       }
     end
     local function previewGenerationSettings()
-      if not WIN_ENV then return LrView.kIgnoredView end
       return f:column{
+        enabled = imageMagickAvailabilityBinding(),
+        tooltip = imageMagickTooltipBinding(),
         spacing = f:control_spacing(),
         f:row {
           bind_to_object = prefs,
@@ -1341,6 +1407,46 @@ function FocusPointPrefs.genSectionsForBottomOfDialog( f )
     }
   end
   local function sectionFocusMask()
+    local focusMaskAvailable, focusMaskUnavailableReason =
+      PlatformUtils.getFocusMaskAvailability()
+    if focusMaskAvailable == nil then
+      -- macOS platform queries must run from an async task. Bind the settings
+      -- controls to Lightroom's observable Plugin Manager property table so
+      -- their enabled state changes as soon as the query finishes.
+      propertyTable[FOCUS_MASK_UI_AVAILABLE_KEY] = false
+      propertyTable[FOCUS_MASK_UI_TOOLTIP_KEY] =
+        "Checking platform compatibility..."
+      LrTasks.startAsyncTask(function()
+        local initializeOk, initializeError =
+          LrTasks.pcall(PlatformUtils.initialize)
+        local available, reason = PlatformUtils.getFocusMaskAvailability()
+        if not initializeOk then
+          available = false
+          reason = "Unable to determine platform compatibility. " ..
+            tostring(initializeError)
+        end
+        propertyTable[FOCUS_MASK_UI_AVAILABLE_KEY] = available == true
+        propertyTable[FOCUS_MASK_UI_TOOLTIP_KEY] = available and "" or
+          (reason or "Unable to determine platform compatibility.")
+      end)
+    else
+      propertyTable[FOCUS_MASK_UI_AVAILABLE_KEY] = focusMaskAvailable == true
+      propertyTable[FOCUS_MASK_UI_TOOLTIP_KEY] = focusMaskAvailable and "" or
+        (focusMaskUnavailableReason or "Unable to determine platform compatibility.")
+    end
+
+    local function focusMaskAvailabilityBinding()
+      return bind {
+        key = FOCUS_MASK_UI_AVAILABLE_KEY,
+        object = propertyTable,
+      }
+    end
+    local function focusMaskTooltipBinding()
+      return bind {
+        key = FOCUS_MASK_UI_TOOLTIP_KEY,
+        object = propertyTable,
+      }
+    end
     return
     {
       title = "Focus Mask",
@@ -1352,6 +1458,8 @@ function FocusPointPrefs.genSectionsForBottomOfDialog( f )
         f:popup_menu {
           title = "focusMaskQuality",
           value = bind("focusMaskQuality"),
+          enabled = focusMaskAvailabilityBinding(),
+          tooltip = focusMaskTooltipBinding(),
           width_in_chars = dropDownWidth,
           items = {
             { title = "Standard", value = FocusPointPrefs.focusMaskQualityStandard },
@@ -1371,6 +1479,8 @@ function FocusPointPrefs.genSectionsForBottomOfDialog( f )
         f:popup_menu {
           title = "focusMaskSensitivity",
           value = bind("focusMaskSensitivity"),
+          enabled = focusMaskAvailabilityBinding(),
+          tooltip = focusMaskTooltipBinding(),
           width_in_chars = dropDownWidth,
           items = {
             { title  = "1", value =  1},
@@ -1395,6 +1505,8 @@ function FocusPointPrefs.genSectionsForBottomOfDialog( f )
         f:popup_menu {
           title = "focusMaskColor",
           value = bind("focusMaskColor"),
+          enabled = focusMaskAvailabilityBinding(),
+          tooltip = focusMaskTooltipBinding(),
           width_in_chars = dropDownWidth,
           items = {
             { title = "Green",   value = "green"   },
@@ -1418,6 +1530,8 @@ function FocusPointPrefs.genSectionsForBottomOfDialog( f )
         f:popup_menu {
           title = "focusMaskRetainDialogChanges",
           value = bind("focusMaskRetainDialogChanges"),
+          enabled = focusMaskAvailabilityBinding(),
+          tooltip = focusMaskTooltipBinding(),
           width_in_chars = dropDownWidth,
           items = {
             { title = "On",  value = true },

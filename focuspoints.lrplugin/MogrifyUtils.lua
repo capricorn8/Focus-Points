@@ -38,17 +38,15 @@ local LrTasks           = import 'LrTasks'
 -- Required Lua definitions
 local FocusPointPrefs   = require 'FocusPointPrefs'
 local Log               = require 'Log'
+local PlatformUtils     = require 'PlatformUtils'
 local Utils             = require 'Utils'
 
 -- Forward references to local functions
 local exportPhoto, exportPreview
 
 -- Local variables -------------------------------------------------------------
-local mogrifyPath = LrPathUtils.child( _PLUGIN.path, "bin" )
-mogrifyPath = LrPathUtils.child( mogrifyPath, "ImageMagick" )
-mogrifyPath = LrPathUtils.child( mogrifyPath, "magick.exe")
-
 local tempFileName
+local tempThumbName
 local resizeParams
 local previewReady
 
@@ -63,6 +61,28 @@ local colorMap = {
   black   = "black",
   orange  = "orange",
 }
+
+local function shellQuote(value)
+  return "'" .. string.gsub(value, "'", "'\\''") .. "'"
+end
+
+-- ImageMagick's -script tokenizer accepts shell-style single-quoted tokens.
+-- This quoting is for the script parser, not for the process shell.
+local function quoteMagickScriptValue(value)
+  return "'" .. string.gsub(value, "'", "'\\''") .. "'"
+end
+
+local function cleanupFile(fileName, description)
+  if fileName and LrFileUtils.exists(fileName) then
+    local deleted, deleteError = LrFileUtils.delete(fileName)
+    if not deleted or LrFileUtils.exists(fileName) then
+      Log.logWarn("Mogrify", "Unable to delete " .. description .. " " ..
+        fileName .. (deleteError and (": " .. tostring(deleteError)) or ""))
+      return false
+    end
+  end
+  return true
+end
 
 --[[----------------------------------------------------------------------------
   private string
@@ -81,9 +101,9 @@ local function getImageFileName(photo)
   local leafName  = LrPathUtils.leafName( orgPath )
   local leafWOExt = LrPathUtils.removeExtension( leafName )
   local tempPath  = LrPathUtils.getStandardFilePath( "temp" )
-  local thumbName = LrPathUtils.child( tempPath, leafWOExt .. "-thumb.jpg" )
+  tempThumbName  = LrPathUtils.child( tempPath, leafWOExt .. "-thumb.jpg" )
   tempFileName    = LrPathUtils.child( tempPath, leafWOExt .. "-fpoints.jpg" )
-  return tempFileName, thumbName
+  return tempFileName, tempThumbName
 end
 
 
@@ -97,21 +117,28 @@ end
 ------------------------------------------------------------------------------]]
 local function createMagickScript(photo, params)
   local scriptName = Utils.getTempFileName()
-  local imageFileName = getImageFileName(photo)
+  local imageFileName = tempFileName
+  if not imageFileName then
+    return nil, "No temporary image path is available for the ImageMagick script."
+  end
 
-  local success, _errorCode = pcall(function()
-    local file = io.open(scriptName, "w")
-    if file then
-      file:write('-read \"' .. imageFileName .. '\"', "\n")
-      file:write(params, "\n")
-      file:write('-write \"' .. imageFileName .. '\"', "\n")
-      file:close()
-    end
+  local file
+  local success, errorText = pcall(function()
+    file = assert(io.open(scriptName, "w"))
+    assert(file:write('-read ', quoteMagickScriptValue(imageFileName), "\n"))
+    assert(file:write(params, "\n"))
+    assert(file:write('-write ', quoteMagickScriptValue(imageFileName), "\n"))
+    local closed, closeError = file:close()
+    file = nil
+    assert(closed, closeError)
   end)
+  if file then pcall(file.close, file) end
   if not success then
-    local errorText = 'FATAL error creating script file ' .. scriptName
-    Log.logError('Mogrify', errorText)
-    return nil
+    cleanupFile(scriptName, "ImageMagick script")
+    local message = 'Unable to create ImageMagick script ' .. scriptName ..
+      ': ' .. tostring(errorText)
+    Log.logError('Mogrify', message)
+    return nil, message
   end
   return scriptName
 end
@@ -128,29 +155,71 @@ end
   Returns true on success and false on failure.
 ------------------------------------------------------------------------------]]
 local function mogrifyExecute(photo, params)
-
-  local scriptName = createMagickScript(photo, params)
-  if not scriptName then return false end
-
-  local cmdline    = '\"' .. mogrifyPath .. '\"' .. ' -script ' .. '\"' .. scriptName .. '\"'
-
-  Log.logDebug("Mogrify", cmdline )
-  local rc = LrTasks.execute( '\"' .. cmdline .. '\"' )
-
-  if rc ~= 0 then
-    Log.logError("Mogrify", 'Error calling: ' .. cmdline .. ", return code " .. rc)
+  local available, unavailableReason, mogrifyPath =
+    PlatformUtils.getImageMagickAvailability()
+  if available ~= true then
+    Log.logError("Mogrify", unavailableReason or
+      "ImageMagick platform compatibility has not been determined.")
     return false
   end
 
-  local prefs = LrPrefs.prefsForPlugin( nil )
-  if prefs.loggingLevel ~= "DEBUG" then
-    -- keep temporary script file for log level DEBUG
-    if LrFileUtils.exists(scriptName) and not LrFileUtils.delete(scriptName) then
-      Log.logWarn("Mogrify", "Error deleting mogrify script file " .. scriptName)
-    end
+  local scriptName, scriptError = createMagickScript(photo, params)
+  if not scriptName then
+    Log.logError("Mogrify", scriptError or "Unable to create ImageMagick script.")
+    return false
   end
 
-  return true
+  local commandLine
+  local returnCode
+  local errorOutput
+  local stderrPath
+  if WIN_ENV then
+    -- Preserve the established Windows command construction and execution.
+    commandLine = '\"' .. mogrifyPath .. '\"' .. ' -script ' .. '\"' .. scriptName .. '\"'
+    Log.logDebug("Mogrify", commandLine)
+    local executeOk, result = LrTasks.pcall(LrTasks.execute, '\"' .. commandLine .. '\"')
+    if executeOk then
+      returnCode = result
+    else
+      errorOutput = tostring(result)
+    end
+  else
+    stderrPath = Utils.getTempFileName()
+    commandLine = shellQuote(mogrifyPath) .. ' -script ' ..
+      shellQuote(scriptName) .. ' 2> ' .. shellQuote(stderrPath)
+    Log.logDebug("Mogrify", commandLine)
+    local executeOk, result = LrTasks.pcall(LrTasks.execute, commandLine)
+    if executeOk then
+      returnCode = result
+    else
+      errorOutput = tostring(result)
+    end
+    if LrFileUtils.exists(stderrPath) then
+      local capturedError = LrFileUtils.readFile(stderrPath)
+      if capturedError and capturedError ~= "" then
+        errorOutput = (errorOutput and errorOutput .. "\n" or "") .. capturedError
+      end
+    end
+    cleanupFile(stderrPath, "ImageMagick error output")
+  end
+
+  local succeeded = returnCode == 0
+  if not succeeded then
+    local details = errorOutput and string.gsub(errorOutput, "%s+$", "") or ""
+    local message = "Error calling ImageMagick: " .. tostring(commandLine) ..
+      ", return code " .. tostring(returnCode)
+    if details ~= "" then message = message .. "\n" .. details end
+    Log.logError("Mogrify", message)
+  end
+
+  local prefs = LrPrefs.prefsForPlugin(nil)
+  if prefs.loggingLevel == "DEBUG" then
+    Log.logDebug("Mogrify", "Retaining ImageMagick command script: " .. scriptName)
+  else
+    -- Clean up after both success and failure unless diagnostic logging is on.
+    cleanupFile(scriptName, "ImageMagick script")
+  end
+  return succeeded
 end
 
 --[[----------------------------------------------------------------------------
@@ -635,6 +704,12 @@ end
   ySize: height in pixel of the create temporary photo
 ------------------------------------------------------------------------------]]
 function MogrifyUtils.createDiskImage(photo, xSize, ySize)
+  local available, unavailableReason =
+    PlatformUtils.getImageMagickAvailability()
+  if available ~= true then
+    return nil, FocusPointPrefs.displayMode, unavailableReason or
+      "ImageMagick is unavailable."
+  end
   local fileName, displayMode, errorText = writeToDisk (photo, xSize, ySize)
   if fileName then
     mogrifyResize(xSize, ySize)  -- this only determines the resize params!
@@ -670,12 +745,17 @@ end
   Delete the temporary file (created by 'MogrifyUtils.exportToDisk')
 ------------------------------------------------------------------------------]]
 function MogrifyUtils.cleanup()
-  if LrFileUtils.exists(tempFileName) then
-    local _, errorMsg = LrFileUtils.delete( tempFileName )
-    if errorMsg ~= nil then
-      Log.logWarn('Mogrify', "Unable to delete Mogrify temp file " .. tempFileName .. ": " .. errorMsg)
+  if tempFileName then
+    if cleanupFile(tempFileName, "Mogrify temporary image") then
+      tempFileName = nil
     end
   end
+  if tempThumbName then
+    if cleanupFile(tempThumbName, "Mogrify preview diagnostic image") then
+      tempThumbName = nil
+    end
+  end
+  resizeParams = nil
 end
 
 return MogrifyUtils
