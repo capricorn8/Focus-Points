@@ -1,4 +1,4 @@
-name: Build on Windows x86-64
+Build Focus Mask Processor (Windows x86-64)
 run-name: Build Windows x86-64 processor
 
 on:
