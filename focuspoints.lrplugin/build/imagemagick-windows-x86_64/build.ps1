@@ -19,19 +19,146 @@ $TemplatesSha = '18f9ec6cbf5f55785096efe96274b2a1348f7c3f0c85ffaded8fede37d51d6e
 $PluginRoot = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
 if (-not $BaselineExecutable) { $BaselineExecutable = Join-Path $PluginRoot 'bin\ImageMagick\magick.exe' }
 
+# The workflow uses PowerShell 7, whose Process API supports argument lists
+# and terminating a process together with its descendants.
+if ($PSVersionTable.PSVersion.Major -lt 7) { throw 'PowerShell 7 or later is required.' }
+$script:ProgressLog = $null
+$script:NativeLog = $null
+$script:CurrentOperation = 'initialization'
+
+function Write-BuildProgress {
+    param([string]$Message)
+    $Line = '{0} {1}' -f [DateTimeOffset]::Now.ToString('o'), $Message
+    [Console]::WriteLine($Line)
+    if ($script:ProgressLog) { [IO.File]::AppendAllText($script:ProgressLog, $Line + [Environment]::NewLine) }
+}
+
+function Invoke-BuildStep {
+    param([string]$Name, [scriptblock]$Action)
+    $Previous = $script:CurrentOperation
+    $script:CurrentOperation = $Name
+    $Watch = [Diagnostics.Stopwatch]::StartNew()
+    Write-BuildProgress "START $Name"
+    try {
+        & $Action
+        $Watch.Stop()
+        Write-BuildProgress ("DONE {0} elapsed={1:F2}s" -f $Name, $Watch.Elapsed.TotalSeconds)
+    } catch {
+        $Watch.Stop()
+        Write-BuildProgress ("FAILED {0} elapsed={1:F2}s error={2}" -f $Name, $Watch.Elapsed.TotalSeconds, $_.Exception.Message)
+        throw
+    } finally { $script:CurrentOperation = $Previous }
+}
+
+function Invoke-LoggedProcess {
+    param(
+        [string]$Executable, [string[]]$Arguments = @(),
+        [ValidateRange(1, 14400)][int]$TimeoutSeconds = 300,
+        [string]$WorkingDirectory = '',
+        [switch]$Capture, [switch]$Quiet,
+        [int[]]$AllowedExitCodes = @(0)
+    )
+    $Command = ConvertTo-Json -Compress -InputObject (@($Executable) + @($Arguments))
+    Write-BuildProgress "PROCESS START operation=$script:CurrentOperation timeout=${TimeoutSeconds}s command=$Command"
+    $Watch = [Diagnostics.Stopwatch]::StartNew()
+    $Process = [Diagnostics.Process]::new()
+    $Writer = $null
+    $Started = $false
+    $OutText = [Text.StringBuilder]::new()
+    $ErrText = [Text.StringBuilder]::new()
+    try {
+        $Info = [Diagnostics.ProcessStartInfo]::new()
+        $Info.FileName = $Executable
+        foreach ($Argument in $Arguments) { $Info.ArgumentList.Add($Argument) }
+        if ($WorkingDirectory) { $Info.WorkingDirectory = $WorkingDirectory }
+        $Info.UseShellExecute = $false
+        $Info.CreateNoWindow = $true
+        $Info.RedirectStandardInput = $true
+        $Info.RedirectStandardOutput = $true
+        $Info.RedirectStandardError = $true
+        $Process.StartInfo = $Info
+        if ($script:NativeLog) {
+            $Writer = [IO.StreamWriter]::new($script:NativeLog, $true)
+            $Writer.AutoFlush = $true
+            $Writer.WriteLine("=== $script:CurrentOperation $Command ===")
+        }
+        $Started = $Process.Start()
+        if (-not $Started) { throw 'Process could not be started.' }
+        $Process.StandardInput.Close()
+        $OutTask = $Process.StandardOutput.ReadLineAsync()
+        $ErrTask = $Process.StandardError.ReadLineAsync()
+        while ($null -ne $OutTask -or $null -ne $ErrTask -or -not $Process.HasExited) {
+            if ($Watch.Elapsed.TotalSeconds -ge $TimeoutSeconds) {
+                if (-not $Process.HasExited) { $Process.Kill($true) }
+                [void]$Process.WaitForExit(10000)
+                $Code = if ($Process.HasExited) { $Process.ExitCode } else { 'unknown' }
+                throw "Timed out after $TimeoutSeconds seconds; exit=$Code; command=$Command"
+            }
+            if ($null -ne $OutTask -and $OutTask.IsCompleted) {
+                $Line = $OutTask.GetAwaiter().GetResult()
+                if ($null -eq $Line) { $OutTask = $null } else {
+                    if ($Capture) { [void]$OutText.AppendLine($Line) }
+                    if ($Writer) { $Writer.WriteLine("[stdout] $Line") }
+                    if (-not $Quiet) { [Console]::WriteLine($Line) }
+                    $OutTask = $Process.StandardOutput.ReadLineAsync()
+                }
+            }
+            if ($null -ne $ErrTask -and $ErrTask.IsCompleted) {
+                $Line = $ErrTask.GetAwaiter().GetResult()
+                if ($null -eq $Line) { $ErrTask = $null } else {
+                    if ($Capture) { [void]$ErrText.AppendLine($Line) }
+                    if ($Writer) { $Writer.WriteLine("[stderr] $Line") }
+                    if (-not $Quiet) { [Console]::Error.WriteLine($Line) }
+                    $ErrTask = $Process.StandardError.ReadLineAsync()
+                }
+            }
+            $Pending = @()
+            if ($null -ne $OutTask) { $Pending += [Threading.Tasks.Task]$OutTask }
+            if ($null -ne $ErrTask) { $Pending += [Threading.Tasks.Task]$ErrTask }
+            if ($Pending.Count -gt 0) { [void][Threading.Tasks.Task]::WaitAny([Threading.Tasks.Task[]]$Pending, 200) }
+            elseif (-not $Process.HasExited) { [void]$Process.WaitForExit(200) }
+        }
+        $Process.WaitForExit()
+        $Code = $Process.ExitCode
+        $Watch.Stop()
+        if ($Code -notin $AllowedExitCodes) { throw "exit=$Code; command=$Command" }
+        Write-BuildProgress ("PROCESS DONE operation={0} exit={1} elapsed={2:F2}s" -f $script:CurrentOperation, $Code, $Watch.Elapsed.TotalSeconds)
+        if ($Capture) { return [pscustomobject]@{ ExitCode=$Code; Stdout=$OutText.ToString(); Stderr=$ErrText.ToString() } }
+    } catch {
+        $Watch.Stop()
+        $FailureCode = if ($Started -and $Process.HasExited) { $Process.ExitCode } else { 'not available' }
+        Write-BuildProgress ("PROCESS FAILED operation={0} exit={1} elapsed={2:F2}s command={3} error={4}" -f $script:CurrentOperation, $FailureCode, $Watch.Elapsed.TotalSeconds, $Command, $_.Exception.Message)
+        throw
+    } finally {
+        if ($Started -and -not $Process.HasExited) {
+            try { $Process.Kill($true); [void]$Process.WaitForExit(10000) }
+            catch { Write-BuildProgress "WARNING could not terminate process tree: $($_.Exception.Message)" }
+        }
+        $Process.Dispose()
+        if ($Writer) { $Writer.Dispose() }
+    }
+}
+
 function Invoke-Checked {
-    param([string]$Executable, [string[]]$Arguments)
-    & $Executable @Arguments
-    if ($LASTEXITCODE -ne 0) { throw "$Executable exited with code $LASTEXITCODE." }
+    param([string]$Executable, [string[]]$Arguments, [int]$TimeoutSeconds = 300)
+    Invoke-LoggedProcess -Executable $Executable -Arguments $Arguments -TimeoutSeconds $TimeoutSeconds
 }
 
 function Get-PinnedDownload {
     param([string]$Uri, [string]$Path, [string]$Sha256)
-    Write-Host "Downloading $Uri"
-    Invoke-WebRequest -Uri $Uri -OutFile $Path -UseBasicParsing
-    $Actual = (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash
-    if ($Actual -ne $Sha256) { throw "SHA-256 mismatch for $Path. Expected $Sha256, got $Actual." }
-    Write-Host "Verified SHA-256 $Actual"
+    $Name = Split-Path $Path -Leaf
+    Invoke-BuildStep "Download $Name" {
+        $Request = @{ Uri=$Uri; OutFile=$Path; UseBasicParsing=$true; TimeoutSec=600 }
+        if ((Get-Command Invoke-WebRequest).Parameters.ContainsKey('OperationTimeoutSeconds')) {
+            $Request['OperationTimeoutSeconds'] = 600
+        }
+        Invoke-WebRequest @Request
+    }
+    Invoke-BuildStep "Verify SHA-256 $Name" {
+        $Actual = (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash
+        if ($Actual -ne $Sha256) { throw "SHA-256 mismatch for $Path. Expected $Sha256, got $Actual." }
+        Write-BuildProgress "Verified SHA-256 $Actual"
+    }
 }
 
 function Find-VisualStudioTool {
@@ -39,7 +166,8 @@ function Find-VisualStudioTool {
     $ProgramFilesX86 = [Environment]::GetEnvironmentVariable('ProgramFiles(x86)')
     $VsWhere = Join-Path $ProgramFilesX86 'Microsoft Visual Studio\Installer\vswhere.exe'
     if (-not (Test-Path -LiteralPath $VsWhere)) { throw 'Visual Studio Installer / vswhere was not found.' }
-    $VsRoot = & $VsWhere -latest -products '*' -version '[17.0,18.0)' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+    $Result = Invoke-LoggedProcess -Executable $VsWhere -Arguments @('-latest','-products','*','-version','[17.0,18.0)','-requires','Microsoft.VisualStudio.Component.VC.Tools.x86.x64','-property','installationPath') -TimeoutSeconds 60 -Capture -Quiet
+    $VsRoot = $Result.Stdout.Trim()
     if (-not $VsRoot) { throw 'Visual Studio 2022 with the x64 C++ toolset is required.' }
     $Tool = Join-Path $VsRoot $RelativePath
     if (-not (Test-Path -LiteralPath $Tool)) { throw "Required Visual Studio tool not found: $Tool" }
@@ -61,9 +189,8 @@ function Quote-MagickToken {
 
 function Invoke-MagickCapture {
     param([string]$Executable, [string[]]$Arguments)
-    $Result = & $Executable @Arguments 2>&1
-    if ($LASTEXITCODE -ne 0) { throw "$Executable $Arguments failed: $Result" }
-    return ($Result -join [Environment]::NewLine)
+    $Result = Invoke-LoggedProcess -Executable $Executable -Arguments $Arguments -TimeoutSeconds 300 -Capture -Quiet
+    return ($Result.Stdout + $Result.Stderr).TrimEnd()
 }
 
 function Write-PluginScript {
@@ -126,23 +253,25 @@ function Test-Distribution {
     if ($Config.IndexOf((Join-Path $Root 'bin'), [StringComparison]::OrdinalIgnoreCase) -lt 0) {
         throw "Runtime configuration discovery did not report the staged bin directory: $Root"
     }
-    $Headers = (& $DumpBin /headers $Exe 2>&1) -join [Environment]::NewLine
-    if ($LASTEXITCODE -ne 0 -or $Headers -notmatch '8664 machine \(x64\)') { throw 'Executable is not x86-64 PE.' }
-    $Imports = (& $DumpBin /dependents $Exe 2>&1) -join [Environment]::NewLine
-    if ($LASTEXITCODE -ne 0) { throw 'dumpbin dependency inspection failed.' }
-    Write-Host $Imports
-    $Allowed = @('KERNEL32','USER32','ADVAPI32','GDI32','SHELL32','OLE32','OLEAUT32',
-        'COMDLG32','COMCTL32','WS2_32','MSIMG32','BCRYPT','DNSAPI','IPHLPAPI',
-        'GDIPLUS','URLMON','SHLWAPI','RPCRT4','WINMM','IMM32','VERSION','DWMAPI',
-        'UXTHEME','MSVCRT','UCRTBASE','NORMALIZ','CRYPT32','PSAPI','SETUPAPI',
-        'WINDOWSCODECS','WINHTTP','NETAPI32','WTSAPI32','COMBASE')
-    $Names = [regex]::Matches($Imports, '(?im)^\s+([a-z0-9_.-]+)\.dll\s*$')
-    if ($Names.Count -eq 0) { throw 'No PE imports were identified.' }
-    foreach ($Match in $Names) {
-        $Name = $Match.Groups[1].Value.ToUpperInvariant()
-        if ($Name -notin $Allowed -and $Name -notmatch '^(API|EXT)-MS-WIN-') {
-            throw "Unexpected non-system runtime dependency: $Name"
+    Invoke-BuildStep ("Dependency inspection " + $Root) {
+        $Headers = (Invoke-LoggedProcess -Executable $DumpBin -Arguments @('/headers',$Exe) -TimeoutSeconds 120 -Capture -Quiet).Stdout
+        if ($Headers -notmatch '8664 machine \(x64\)') { throw 'Executable is not x86-64 PE.' }
+        $Imports = (Invoke-LoggedProcess -Executable $DumpBin -Arguments @('/dependents',$Exe) -TimeoutSeconds 120 -Capture -Quiet).Stdout
+        Write-Host $Imports
+        $Allowed = @('KERNEL32','USER32','ADVAPI32','GDI32','SHELL32','OLE32','OLEAUT32',
+            'COMDLG32','COMCTL32','WS2_32','MSIMG32','BCRYPT','DNSAPI','IPHLPAPI',
+            'GDIPLUS','URLMON','SHLWAPI','RPCRT4','WINMM','IMM32','VERSION','DWMAPI',
+            'UXTHEME','MSVCRT','UCRTBASE','NORMALIZ','CRYPT32','PSAPI','SETUPAPI',
+            'WINDOWSCODECS','WINHTTP','NETAPI32','WTSAPI32','COMBASE')
+        $Names = [regex]::Matches($Imports, '(?im)^\s+([a-z0-9_.-]+)\.dll\s*$')
+        if ($Names.Count -eq 0) { throw 'No PE imports were identified.' }
+        foreach ($Match in $Names) {
+            $Name = $Match.Groups[1].Value.ToUpperInvariant()
+            if ($Name -notin $Allowed -and $Name -notmatch '^(API|EXT)-MS-WIN-') {
+                throw "Unexpected non-system runtime dependency: $Name"
+            }
         }
+
     }
 
     New-Item -ItemType Directory -Force -Path $TestRoot | Out-Null
@@ -178,8 +307,8 @@ function Compare-Baseline {
     Write-PluginScript $Commands $Fixture $NewOutput '600x600' 20
     Invoke-Checked $Exe @('-script',$Commands)
     Test-MarkerColors $Exe $NewOutput
-    $Metric = (& $Exe compare -metric RMSE $OldOutput $NewOutput 'null:' 2>&1) -join [Environment]::NewLine
-    if ($LASTEXITCODE -gt 1) { throw "Image comparison failed: $Metric" }
+    $Comparison = Invoke-LoggedProcess -Executable $Exe -Arguments @('compare','-metric','RMSE',$OldOutput,$NewOutput,'null:') -TimeoutSeconds 300 -Capture -Quiet -AllowedExitCodes @(0,1)
+    $Metric = ($Comparison.Stdout + $Comparison.Stderr).TrimEnd()
     Write-Utf8 (Join-Path $DiagnosticsDirectory 'visual-comparison-rmse.txt') $Metric
     $Results = @()
     foreach ($Size in @('1200x800','4000x3000','8000x6000')) {
@@ -217,12 +346,16 @@ $OutputDirectory = [IO.Path]::GetFullPath($OutputDirectory)
 $DiagnosticsDirectory = [IO.Path]::GetFullPath($DiagnosticsDirectory)
 if (Test-Path -LiteralPath $OutputDirectory) { throw "Output already exists: $OutputDirectory" }
 New-Item -ItemType Directory -Force -Path $DiagnosticsDirectory | Out-Null
+$script:ProgressLog = Join-Path $DiagnosticsDirectory 'operations.log'
+$script:NativeLog = Join-Path $DiagnosticsDirectory 'native-process.log'
+[IO.File]::WriteAllText($script:ProgressLog, '')
+[IO.File]::WriteAllText($script:NativeLog, '')
 $Work = Join-Path ([IO.Path]::GetTempPath()) ('focuspoints-im-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $Work | Out-Null
 Start-Transcript -Path (Join-Path $DiagnosticsDirectory 'build.log') -Force | Out-Null
 try {
-    $MsBuild = Find-VisualStudioTool 'MSBuild\Current\Bin\amd64\MSBuild.exe'
-    $ToolsetRoot = Find-VisualStudioTool 'VC\Tools\MSVC'
+    $MsBuild = Invoke-BuildStep 'Locate MSBuild' { Find-VisualStudioTool 'MSBuild\Current\Bin\amd64\MSBuild.exe' }
+    $ToolsetRoot = Invoke-BuildStep 'Locate MSVC toolset' { Find-VisualStudioTool 'VC\Tools\MSVC' }
     $Toolset = Get-ChildItem -LiteralPath $ToolsetRoot -Directory | Sort-Object Name -Descending | Select-Object -First 1
     $DumpBin = Join-Path $Toolset.FullName 'bin\Hostx64\x64\dumpbin.exe'
     if (-not (Test-Path -LiteralPath $DumpBin)) { throw "dumpbin not found: $DumpBin" }
@@ -236,90 +369,110 @@ try {
     $ConfigureBase = "https://github.com/ImageMagick/Configure/releases/download/$ConfigureVersion"
     Get-PinnedDownload "$ConfigureBase/Configure.Release.x64.exe" $ConfigureExe $ConfigureSha
     Get-PinnedDownload "$ConfigureBase/files.zip" $ConfigureArchive $TemplatesSha
-    Invoke-Checked 'tar.exe' @('-xf',$ImArchive,'-C',$Work)
-    Invoke-Checked 'tar.exe' @('-xf',$JpegArchive,'-C',$Work)
-    Move-Item -LiteralPath (Join-Path $Work "ImageMagick-$ImVersion") -Destination (Join-Path $Work 'ImageMagick')
-    Move-Item -LiteralPath (Join-Path $Work "libjpeg-turbo-$JpegVersion") -Destination (Join-Path $Work 'jpeg-source')
-    Expand-Archive -LiteralPath $ConfigureArchive -DestinationPath (Split-Path $ConfigureExe) -Force
+
+    Invoke-BuildStep 'Extract ImageMagick source' {
+        Invoke-Checked 'tar.exe' @('-xf',$ImArchive,'-C',$Work) 600
+    }
+    Invoke-BuildStep 'Extract libjpeg-turbo source' {
+        Invoke-Checked 'tar.exe' @('-xf',$JpegArchive,'-C',$Work) 600
+    }
+    Invoke-BuildStep 'Extract Visual Studio templates' {
+        $Destination = (Split-Path $ConfigureExe).Replace("'", "''")
+        $ArchivePath = $ConfigureArchive.Replace("'", "''")
+        $Command = "Expand-Archive -LiteralPath '$ArchivePath' -DestinationPath '$Destination' -Force -ErrorAction Stop"
+        $Encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($Command))
+        Invoke-Checked (Get-Process -Id $PID).Path @('-NoLogo','-NoProfile','-NonInteractive','-EncodedCommand',$Encoded) 600
+    }
+    Invoke-BuildStep 'Prepare source directories' {
+        Move-Item -LiteralPath (Join-Path $Work "ImageMagick-$ImVersion") -Destination (Join-Path $Work 'ImageMagick')
+        Move-Item -LiteralPath (Join-Path $Work "libjpeg-turbo-$JpegVersion") -Destination (Join-Path $Work 'jpeg-source')
+    }
 
     $JpegInstall = Join-Path $Work 'jpeg-install'
     $JpegBuild = Join-Path $Work 'jpeg-build'
-    Invoke-Checked 'cmake' @('-S',(Join-Path $Work 'jpeg-source'),'-B',$JpegBuild,
-        '-G','Visual Studio 17 2022','-A','x64',"-DCMAKE_INSTALL_PREFIX=$JpegInstall",
-        '-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded','-DCMAKE_POLICY_DEFAULT_CMP0091=NEW',
-        '-DENABLE_SHARED=FALSE','-DENABLE_STATIC=TRUE','-DWITH_SIMD=FALSE','-DWITH_TURBOJPEG=FALSE')
-    Invoke-Checked 'cmake' @('--build',$JpegBuild,'--config','Release','--parallel')
-    Invoke-Checked 'cmake' @('--install',$JpegBuild,'--config','Release')
+    Invoke-BuildStep 'Configure libjpeg-turbo' {
+        Invoke-Checked 'cmake' @('-S',(Join-Path $Work 'jpeg-source'),'-B',$JpegBuild,
+            '-G','Visual Studio 17 2022','-A','x64',"-DCMAKE_INSTALL_PREFIX=$JpegInstall",
+            '-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded','-DCMAKE_POLICY_DEFAULT_CMP0091=NEW',
+            '-DENABLE_SHARED=FALSE','-DENABLE_STATIC=TRUE','-DWITH_SIMD=FALSE','-DWITH_TURBOJPEG=FALSE') 600
+    }
+    Invoke-BuildStep 'Compile libjpeg-turbo' {
+        Invoke-Checked 'cmake' @('--build',$JpegBuild,'--config','Release','--parallel') 1800
+    }
+    Invoke-BuildStep 'Install libjpeg-turbo' {
+        Invoke-Checked 'cmake' @('--install',$JpegBuild,'--config','Release') 600
+    }
     $JpegLibs = @(Get-ChildItem (Join-Path $JpegInstall 'lib') -Filter '*jpeg*.lib' -File)
     if ($JpegLibs.Count -ne 1) { throw 'Expected exactly one installed static JPEG library.' }
     if (-not (Test-Path (Join-Path $JpegInstall 'include\jpeglib.h'))) { throw 'JPEG headers missing.' }
 
-    # The upstream generator expects the historical LICENSE name and some
-    # directories absent from release tarballs. Its optional fuzz project is unused.
-    Copy-Item (Join-Path $Work 'ImageMagick\LICENSE.md') (Join-Path $Work 'ImageMagick\LICENSE')
-    foreach ($Directory in @('Artifacts\config','Artifacts\license','ImageMagick\MagickWand\tests')) {
-        New-Item -ItemType Directory -Force -Path (Join-Path $Work $Directory) | Out-Null
-    }
-    Write-Utf8 (Join-Path $Work 'Configure\Configs\oss-fuzz\Config.txt') ("[FUZZ]" + [Environment]::NewLine + [Environment]::NewLine + "[OPTIONAL]" + [Environment]::NewLine)
-    Push-Location (Split-Path $ConfigureExe)
-    try {
-        $Process = Start-Process -FilePath $ConfigureExe -ArgumentList @('-noWizard','-x64','-static',
-            '-linkRuntime','-Q16','-noHdri','-noOpenMP','-noDpc','-VS2022','-onlyMagick') -Wait -PassThru -NoNewWindow
-        if ($Process.ExitCode -ne 0) { throw "VisualMagick configuration failed: $($Process.ExitCode)" }
-    } finally { Pop-Location }
-
-    # The generator has no noOpenCL switch. Disable its generated OpenCL define.
-    # JPEG is built by its pinned upstream CMake project and linked statically.
-    $Header = Join-Path $Work 'ImageMagick\MagickCore\magick-baseconfig.h'
-    $HeaderText = [IO.File]::ReadAllText($Header)
-    if ($HeaderText -notmatch '#define MAGICKCORE_HAVE_CL_CL_H') { throw 'Unexpected generated OpenCL configuration.' }
-    $HeaderText = $HeaderText.Replace('#define MAGICKCORE_HAVE_CL_CL_H', '#undef MAGICKCORE_HAVE_CL_CL_H')
-    $HeaderText += [Environment]::NewLine + '#define MAGICKCORE_JPEG_DELEGATE 1' + [Environment]::NewLine
-    Write-Utf8 $Header $HeaderText
-
-    # Restrict the static coder registry to the formats used by the plugin
-    # and the smoke tests. Keep upstream license text in the generated copy.
-    $CoderList = Join-Path $Work 'ImageMagick\coders\coders-list.h'
-    $CoderText = [IO.File]::ReadAllText($CoderList)
-    $IncludeOffset = $CoderText.IndexOf('#include "coders/coders-private.h"')
-    if ($IncludeOffset -lt 0) { throw 'Unexpected upstream static coder registry.' }
-    $CoderNames = @('JPEG','XC','GRADIENT','NULL','MIFF','RGB')
-    foreach ($CoderName in $CoderNames) {
-        if (-not $CoderText.Contains("AddMagickCoder($CoderName)")) { throw "Missing upstream coder: $CoderName" }
-    }
-    $CoderText = $CoderText.Substring(0,$IncludeOffset) + '#include "coders/coders-private.h"' + [Environment]::NewLine
-    foreach ($CoderName in $CoderNames) { $CoderText += "AddMagickCoder($CoderName)" + [Environment]::NewLine }
-    Write-Utf8 $CoderList $CoderText
-
-    $Projects = Get-ChildItem (Join-Path $Work 'ProjectFiles') -Recurse -Filter '*.vcxproj' -File
-    if (-not $Projects) { throw 'No generated Visual Studio projects.' }
-    foreach ($Project in $Projects) {
-        $Text = [IO.File]::ReadAllText($Project.FullName)
-        if ($Text -notmatch '>MultiThreaded</RuntimeLibrary>') { throw "Expected static CRT in $($Project.FullName)" }
-        $Text = $Text.Replace('%(AdditionalIncludeDirectories)', '$(SolutionDir)jpeg-install\include;%(AdditionalIncludeDirectories)')
-        if ($Project.Name -eq 'APP_magick.vcxproj') {
-            $Text = $Text.Replace('%(AdditionalDependencies)', ('$(SolutionDir)jpeg-install\lib\' + $JpegLibs[0].Name + ';%(AdditionalDependencies)'))
+    Invoke-BuildStep 'Generate Visual Studio projects' {
+        # The upstream generator expects the historical LICENSE name and some
+        # directories absent from release tarballs. Its optional fuzz project is unused.
+        Copy-Item (Join-Path $Work 'ImageMagick\LICENSE.md') (Join-Path $Work 'ImageMagick\LICENSE')
+        foreach ($Directory in @('Artifacts\config','Artifacts\license','ImageMagick\MagickWand\tests')) {
+            New-Item -ItemType Directory -Force -Path (Join-Path $Work $Directory) | Out-Null
         }
-        Write-Utf8 $Project.FullName $Text
+        Write-Utf8 (Join-Path $Work 'Configure\Configs\oss-fuzz\Config.txt') ("[FUZZ]" + [Environment]::NewLine + [Environment]::NewLine + "[OPTIONAL]" + [Environment]::NewLine)
+        Invoke-LoggedProcess -Executable $ConfigureExe -Arguments @('-noWizard','-x64','-static',
+            '-linkRuntime','-Q16','-noHdri','-noOpenMP','-noDpc','-VS2022','-onlyMagick') -TimeoutSeconds 600 -WorkingDirectory (Split-Path $ConfigureExe)
+    }
+    Invoke-BuildStep 'Configure ImageMagick projects' {
+        # The generator has no noOpenCL switch. Disable its generated OpenCL define.
+        # JPEG is built by its pinned upstream CMake project and linked statically.
+        $Header = Join-Path $Work 'ImageMagick\MagickCore\magick-baseconfig.h'
+        $HeaderText = [IO.File]::ReadAllText($Header)
+        if ($HeaderText -notmatch '#define MAGICKCORE_HAVE_CL_CL_H') { throw 'Unexpected generated OpenCL configuration.' }
+        $HeaderText = $HeaderText.Replace('#define MAGICKCORE_HAVE_CL_CL_H', '#undef MAGICKCORE_HAVE_CL_CL_H')
+        $HeaderText += [Environment]::NewLine + '#define MAGICKCORE_JPEG_DELEGATE 1' + [Environment]::NewLine
+        Write-Utf8 $Header $HeaderText
+
+        # Restrict the static coder registry to the formats used by the plugin
+        # and the smoke tests. Keep upstream license text in the generated copy.
+        $CoderList = Join-Path $Work 'ImageMagick\coders\coders-list.h'
+        $CoderText = [IO.File]::ReadAllText($CoderList)
+        $IncludeOffset = $CoderText.IndexOf('#include "coders/coders-private.h"')
+        if ($IncludeOffset -lt 0) { throw 'Unexpected upstream static coder registry.' }
+        $CoderNames = @('JPEG','XC','GRADIENT','NULL','MIFF','RGB')
+        foreach ($CoderName in $CoderNames) {
+            if (-not $CoderText.Contains("AddMagickCoder($CoderName)")) { throw "Missing upstream coder: $CoderName" }
+        }
+        $CoderText = $CoderText.Substring(0,$IncludeOffset) + '#include "coders/coders-private.h"' + [Environment]::NewLine
+        foreach ($CoderName in $CoderNames) { $CoderText += "AddMagickCoder($CoderName)" + [Environment]::NewLine }
+        Write-Utf8 $CoderList $CoderText
+
+        $Projects = Get-ChildItem (Join-Path $Work 'ProjectFiles') -Recurse -Filter '*.vcxproj' -File
+        if (-not $Projects) { throw 'No generated Visual Studio projects.' }
+        foreach ($Project in $Projects) {
+            $Text = [IO.File]::ReadAllText($Project.FullName)
+            if ($Text -notmatch '>MultiThreaded</RuntimeLibrary>') { throw "Expected static CRT in $($Project.FullName)" }
+            $Text = $Text.Replace('%(AdditionalIncludeDirectories)', '$(SolutionDir)jpeg-install\include;%(AdditionalIncludeDirectories)')
+            if ($Project.Name -eq 'APP_magick.vcxproj') {
+                $Text = $Text.Replace('%(AdditionalDependencies)', ('$(SolutionDir)jpeg-install\lib\' + $JpegLibs[0].Name + ';%(AdditionalDependencies)'))
+            }
+            Write-Utf8 $Project.FullName $Text
+        }
     }
     $Solution = Join-Path $Work 'IM7.Static.x64.sln'
-    Invoke-Checked $MsBuild @($Solution,'/t:APP_magick','/m','/p:Configuration=Release','/p:Platform=x64','/verbosity:minimal','/nologo')
+    Invoke-BuildStep 'Compile ImageMagick' {
+        Invoke-Checked $MsBuild @($Solution,'/t:APP_magick','/m','/p:Configuration=Release','/p:Platform=x64','/verbosity:normal','/nodeReuse:false','/nologo') 5400
+    }
     $BuiltBin = Join-Path $Work 'Artifacts\bin'
     $BuiltExe = Join-Path $BuiltBin 'magick.exe'
-    if (-not (Test-Path -LiteralPath $BuiltExe)) { throw "Built executable missing: $BuiltExe" }
-
     $StageBin = Join-Path $OutputDirectory 'bin'
-    New-Item -ItemType Directory -Path $StageBin -Force | Out-Null
-    Copy-Item -LiteralPath $BuiltExe -Destination $StageBin
-    Get-ChildItem -LiteralPath $BuiltBin -File | Where-Object { $_.Extension -in @('.xml','.icc') } |
-        Copy-Item -Destination $StageBin
-    Copy-Item (Join-Path $Work 'ImageMagick\LICENSE.md') (Join-Path $OutputDirectory 'LICENSE-ImageMagick.md')
-    Copy-Item (Join-Path $Work 'jpeg-source\LICENSE.md') (Join-Path $OutputDirectory 'LICENSE-libjpeg-turbo.md')
-    Copy-Item (Join-Path $Work 'jpeg-source\README.ijg') (Join-Path $OutputDirectory 'README.ijg')
-    Write-Utf8 (Join-Path $OutputDirectory 'NOTICE.txt') ("Focus-Points ImageMagick Windows x86-64 experimental distribution." +
-        [Environment]::NewLine + "This software is based in part on the work of the Independent JPEG Group." +
-        [Environment]::NewLine + "See the accompanying ImageMagick and libjpeg-turbo licenses and README.ijg." + [Environment]::NewLine)
-
+    Invoke-BuildStep 'Stage distribution' {
+        if (-not (Test-Path -LiteralPath $BuiltExe)) { throw "Built executable missing: $BuiltExe" }
+        New-Item -ItemType Directory -Path $StageBin -Force | Out-Null
+        Copy-Item -LiteralPath $BuiltExe -Destination $StageBin
+        Get-ChildItem -LiteralPath $BuiltBin -File | Where-Object { $_.Extension -in @('.xml','.icc') } |
+            Copy-Item -Destination $StageBin
+        Copy-Item (Join-Path $Work 'ImageMagick\LICENSE.md') (Join-Path $OutputDirectory 'LICENSE-ImageMagick.md')
+        Copy-Item (Join-Path $Work 'jpeg-source\LICENSE.md') (Join-Path $OutputDirectory 'LICENSE-libjpeg-turbo.md')
+        Copy-Item (Join-Path $Work 'jpeg-source\README.ijg') (Join-Path $OutputDirectory 'README.ijg')
+        Write-Utf8 (Join-Path $OutputDirectory 'NOTICE.txt') ("Focus-Points ImageMagick Windows x86-64 experimental distribution." +
+            [Environment]::NewLine + "This software is based in part on the work of the Independent JPEG Group." +
+            [Environment]::NewLine + "See the accompanying ImageMagick and libjpeg-turbo licenses and README.ijg." + [Environment]::NewLine)
+    }
     # Hide the build tree so discovery cannot accidentally use build resources.
     $Hidden = $Work + '-hidden'
     Move-Item -LiteralPath $Work -Destination $Hidden
@@ -332,38 +485,53 @@ try {
         $SavedEnvironment[$Variable.Name] = $Variable.Value
     }
     try {
-        foreach ($Name in @($SavedEnvironment.Keys | Where-Object { $_ -like 'MAGICK_*' })) {
-            [Environment]::SetEnvironmentVariable($Name, $null, 'Process')
+        try {
+            foreach ($Name in @($SavedEnvironment.Keys | Where-Object { $_ -like 'MAGICK_*' })) {
+                [Environment]::SetEnvironmentVariable($Name, $null, 'Process')
+            }
+            [Environment]::SetEnvironmentVariable('PATH', (Join-Path $env:SystemRoot 'System32'), 'Process')
+            Invoke-BuildStep 'Functional validation original' {
+                Test-Distribution $OutputDirectory (Join-Path $TestBase 'original test data') $DumpBin
+            }
+            Invoke-BuildStep 'Relocate distribution' {
+                Copy-Item -LiteralPath $OutputDirectory -Destination $Relocated -Recurse
+            }
+            Invoke-BuildStep 'Functional validation relocated' {
+                Test-Distribution $Relocated (Join-Path $TestBase 'relocated test data') $DumpBin
+            }
+        } finally {
+            foreach ($Name in $SavedEnvironment.Keys) { [Environment]::SetEnvironmentVariable($Name, $SavedEnvironment[$Name], 'Process') }
         }
-        [Environment]::SetEnvironmentVariable('PATH', (Join-Path $env:SystemRoot 'System32'), 'Process')
-        Test-Distribution $OutputDirectory (Join-Path $TestBase 'original test data') $DumpBin
-        Copy-Item -LiteralPath $OutputDirectory -Destination $Relocated -Recurse
-        Test-Distribution $Relocated (Join-Path $TestBase 'relocated test data') $DumpBin
-    } catch {
-        Remove-Item -LiteralPath $TestBase -Recurse -Force -ErrorAction SilentlyContinue
-        throw
-    } finally {
-        foreach ($Name in $SavedEnvironment.Keys) { [Environment]::SetEnvironmentVariable($Name, $SavedEnvironment[$Name], 'Process') }
+        Invoke-BuildStep 'Performance and visual comparison' {
+            Compare-Baseline (Join-Path $OutputDirectory 'bin\magick.exe') (Join-Path $TestBase 'benchmark')
+        }
+    } finally { Remove-Item -LiteralPath $TestBase -Recurse -Force -ErrorAction SilentlyContinue }
+
+    Invoke-BuildStep 'Create distribution archive and size report' {
+        $ExeSize = (Get-Item (Join-Path $StageBin 'magick.exe')).Length
+        $TotalSize = (Get-ChildItem -LiteralPath $OutputDirectory -Recurse -File | Measure-Object Length -Sum).Sum
+        $Archive = Join-Path (Split-Path $OutputDirectory) 'ImageMagick-windows-x86_64-experimental.zip'
+        if (Test-Path -LiteralPath $Archive) { throw "Archive already exists: $Archive" }
+        Compress-Archive -Path $OutputDirectory -DestinationPath $Archive -CompressionLevel Optimal
+        Write-Host "Experimental executable bytes: $ExeSize; distribution bytes: $TotalSize; ZIP bytes: $((Get-Item $Archive).Length)"
+        $BaselineRoot = Split-Path $BaselineExecutable
+        $BaselineBytes = (Get-ChildItem -LiteralPath $BaselineRoot -Recurse -File | Measure-Object Length -Sum).Sum
+        $BaselineZip = Join-Path $DiagnosticsDirectory ('baseline-' + [guid]::NewGuid().ToString('N') + '.zip')
+        Compress-Archive -LiteralPath $BaselineRoot -DestinationPath $BaselineZip -CompressionLevel Optimal
+        Write-Host "Baseline executable bytes: $((Get-Item -LiteralPath $BaselineExecutable).Length); directory bytes: $BaselineBytes; ZIP bytes: $((Get-Item $BaselineZip).Length)"
+        Remove-Item -LiteralPath $BaselineZip -Force
+        Write-Host "Validated archive: $Archive"
     }
-    try {
-        Compare-Baseline (Join-Path $OutputDirectory 'bin\magick.exe') (Join-Path $TestBase 'benchmark')
-    } finally {
-        Remove-Item -LiteralPath $TestBase -Recurse -Force -ErrorAction SilentlyContinue
-    }
-    $ExeSize = (Get-Item (Join-Path $StageBin 'magick.exe')).Length
-    $TotalSize = (Get-ChildItem -LiteralPath $OutputDirectory -Recurse -File | Measure-Object Length -Sum).Sum
-    $Archive = Join-Path (Split-Path $OutputDirectory) 'ImageMagick-windows-x86_64-experimental.zip'
-    if (Test-Path -LiteralPath $Archive) { throw "Archive already exists: $Archive" }
-    Compress-Archive -Path $OutputDirectory -DestinationPath $Archive -CompressionLevel Optimal
-    Write-Host "Experimental executable bytes: $ExeSize; distribution bytes: $TotalSize; ZIP bytes: $((Get-Item $Archive).Length)"
-    $BaselineRoot = Split-Path $BaselineExecutable
-    $BaselineBytes = (Get-ChildItem -LiteralPath $BaselineRoot -Recurse -File | Measure-Object Length -Sum).Sum
-    $BaselineZip = Join-Path $DiagnosticsDirectory ('baseline-' + [guid]::NewGuid().ToString('N') + '.zip')
-    Compress-Archive -LiteralPath $BaselineRoot -DestinationPath $BaselineZip -CompressionLevel Optimal
-    Write-Host "Baseline executable bytes: $((Get-Item -LiteralPath $BaselineExecutable).Length); directory bytes: $BaselineBytes; ZIP bytes: $((Get-Item $BaselineZip).Length)"
-    Remove-Item -LiteralPath $BaselineZip -Force
-    Write-Host "Validated archive: $Archive"
 } finally {
-    Stop-Transcript | Out-Null
-    if (-not $KeepBuild -and (Test-Path -LiteralPath $Work)) { Remove-Item -LiteralPath $Work -Recurse -Force }
+    try {
+        if (-not $KeepBuild -and (Test-Path -LiteralPath $Work)) {
+            $TempRoot = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\') + '\'
+            $FullWork = [IO.Path]::GetFullPath($Work)
+            if (-not $FullWork.StartsWith($TempRoot, [StringComparison]::OrdinalIgnoreCase) -or
+                (Split-Path $FullWork -Leaf) -notmatch '^focuspoints-im-[0-9a-f]{32}(-hidden)?$') {
+                throw "Refusing to remove unexpected build directory: $FullWork"
+            }
+            Invoke-BuildStep 'Clean build workspace' { Remove-Item -LiteralPath $FullWork -Recurse -Force }
+        }
+    } finally { Stop-Transcript | Out-Null }
 }
