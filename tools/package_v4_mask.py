@@ -1443,9 +1443,21 @@ def validate_release_plan(plan: PackagePlan) -> None:
             fail("Excluded development content is present in release plan: {}.".format(name))
 
 
-def package_zip_info(path: str, kind: str, mode: int) -> zipfile.ZipInfo:
+def capture_package_timestamp() -> dt.datetime:
+    return dt.datetime.now().astimezone()
+
+
+def zip_timestamp_from_local(package_time: dt.datetime) -> tuple[int, int, int, int, int, int]:
+    if not 1980 <= package_time.year <= 2107:
+        fail("Package date is outside the ZIP timestamp range: {}.".format(package_time.isoformat()))
+    # ZIP's DOS timestamp stores seconds in two-second increments.
+    return (package_time.year, package_time.month, package_time.day, package_time.hour,
+            package_time.minute, package_time.second // 2 * 2)
+
+
+def package_zip_info(path: str, kind: str, mode: int, zip_timestamp: tuple) -> zipfile.ZipInfo:
     name = path + "/" if kind == "directory" else path
-    info = zipfile.ZipInfo(name)
+    info = zipfile.ZipInfo(name, date_time=zip_timestamp)
     info.create_system = 3
     info.compress_type = zipfile.ZIP_STORED if kind == "directory" else zipfile.ZIP_DEFLATED
     file_type = {"directory": stat.S_IFDIR, "file": stat.S_IFREG, "symlink": stat.S_IFLNK}[kind]
@@ -1455,19 +1467,19 @@ def package_zip_info(path: str, kind: str, mode: int) -> zipfile.ZipInfo:
     return info
 
 
-def zip_write_symlink(archive: zipfile.ZipFile, entry: dict, target_bytes: bytes) -> None:
+def zip_write_symlink(archive: zipfile.ZipFile, entry: dict, target_bytes: bytes, zip_timestamp: tuple) -> None:
     expected = entry["target"].encode("utf-8", "surrogateescape")
     if target_bytes != expected:
         fail("Symbolic link target changed while packaging {}.".format(entry["path"]))
-    archive.writestr(package_zip_info(entry["path"], "symlink", entry["mode"]), target_bytes)
+    archive.writestr(package_zip_info(entry["path"], "symlink", entry["mode"], zip_timestamp), target_bytes)
     entry["zip_size"] = len(target_bytes)
 
 
-def zip_write_stream(archive: zipfile.ZipFile, entry: dict, source, expected_sha: str | None = None,
+def zip_write_stream(archive: zipfile.ZipFile, entry: dict, source, zip_timestamp: tuple, expected_sha: str | None = None,
                      expected_size: int | None = None) -> tuple[str, int]:
     digest = hashlib.sha256()
     size = 0
-    info = package_zip_info(entry["path"], "file", entry["mode"])
+    info = package_zip_info(entry["path"], "file", entry["mode"], zip_timestamp)
     with archive.open(info, "w", force_zip64=True) as destination:
         while True:
             block = source.read(1024 * 1024)
@@ -1487,7 +1499,7 @@ def zip_write_stream(archive: zipfile.ZipFile, entry: dict, source, expected_sha
     return sha, size
 
 
-def zip_write_git_blob(archive: zipfile.ZipFile, entry: dict) -> None:
+def zip_write_git_blob(archive: zipfile.ZipFile, entry: dict, zip_timestamp: tuple) -> None:
     source = entry["source"]
     try:
         process = subprocess.Popen(
@@ -1498,7 +1510,7 @@ def zip_write_git_blob(archive: zipfile.ZipFile, entry: dict) -> None:
         fail("Unable to read Git blob for {}: {}".format(entry["path"], error))
     try:
         with process.stdout:
-            zip_write_stream(archive, entry, process.stdout)
+            zip_write_stream(archive, entry, process.stdout, zip_timestamp)
         stderr = process.stderr.read().decode("utf-8", errors="replace") if process.stderr else ""
         if process.stderr:
             process.stderr.close()
@@ -1511,11 +1523,12 @@ def zip_write_git_blob(archive: zipfile.ZipFile, entry: dict) -> None:
         raise
 
 
-def create_package_zip(zip_path: Path, plan: PackagePlan, components: dict[str, tuple[Path, dict]]) -> None:
+def create_package_zip(zip_path: Path, plan: PackagePlan, components: dict[str, tuple[Path, dict]],
+                       zip_timestamp: tuple) -> None:
     with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, allowZip64=True) as archive:
         for entry in sorted((item for item in plan.entries.values() if item["type"] == "directory"),
                             key=lambda item: item["path"]):
-            archive.writestr(package_zip_info(entry["path"], "directory", entry["mode"]), b"")
+            archive.writestr(package_zip_info(entry["path"], "directory", entry["mode"], zip_timestamp), b"")
 
         for entry in sorted((item for item in plan.entries.values()
                              if item["type"] != "directory" and item["source"]["kind"] != "tar"),
@@ -1526,12 +1539,12 @@ def create_package_zip(zip_path: Path, plan: PackagePlan, components: dict[str, 
                     target_bytes = source["data"]
                 else:
                     fail("Unsupported non-tar symlink source for {}.".format(entry["path"]))
-                zip_write_symlink(archive, entry, target_bytes)
+                zip_write_symlink(archive, entry, target_bytes, zip_timestamp)
             elif source["kind"] == "git":
-                zip_write_git_blob(archive, entry)
+                zip_write_git_blob(archive, entry, zip_timestamp)
             elif source["kind"] == "file":
                 with source["path"].open("rb") as stream:
-                    zip_write_stream(archive, entry, stream, entry["sha256"], entry["size"])
+                    zip_write_stream(archive, entry, stream, zip_timestamp, entry["sha256"], entry["size"])
             else:
                 fail("Unsupported file source for {}.".format(entry["path"]))
 
@@ -1566,7 +1579,7 @@ def create_package_zip(zip_path: Path, plan: PackagePlan, components: dict[str, 
                     elif member.issym():
                         if zip_entry["type"] != "symlink" or member.linkname != zip_entry["target"]:
                             fail("Tar symlink changed while packaging {}.".format(destination))
-                        zip_write_symlink(archive, zip_entry, member.linkname.encode("utf-8", "surrogateescape"))
+                        zip_write_symlink(archive, zip_entry, member.linkname.encode("utf-8", "surrogateescape"), zip_timestamp)
                     elif member.isfile():
                         if zip_entry["type"] != "file":
                             fail("Tar member type changed while packaging {}.".format(destination))
@@ -1574,7 +1587,7 @@ def create_package_zip(zip_path: Path, plan: PackagePlan, components: dict[str, 
                         if stream is None:
                             fail("Unable to read tar member while packaging {}.".format(destination))
                         with stream:
-                            zip_write_stream(archive, zip_entry, stream, item["sha256"], item["size"])
+                            zip_write_stream(archive, zip_entry, stream, zip_timestamp, item["sha256"], item["size"])
                     else:
                         fail("Unsupported tar member type while packaging {}: {}.".format(destination, name))
             if seen != set(expected):
@@ -1767,6 +1780,8 @@ def publish_without_overwrite(source: Path, destination: Path) -> None:
 
 
 def command_package(args, repo_root: Path, cache_root: Path) -> None:
+    package_time = capture_package_timestamp()
+    zip_timestamp = zip_timestamp_from_local(package_time)
     source_commit = resolve_git_commit(repo_root, args.source_revision)
     selected = {
         "windows-focusmask": args.windows_run_id,
@@ -1814,7 +1829,7 @@ def command_package(args, repo_root: Path, cache_root: Path) -> None:
     temp_manifest = temp_dir / manifest_path.name
     published_manifest = False
     try:
-        create_package_zip(temp_zip, plan, components)
+        create_package_zip(temp_zip, plan, components, zip_timestamp)
         validation = validate_release_zip(temp_zip, plan, components)
         zip_digest = sha256_file(temp_zip)
         release_manifest = {
@@ -1822,7 +1837,7 @@ def command_package(args, repo_root: Path, cache_root: Path) -> None:
             "package_name": output.name,
             "repository": REPOSITORY,
             "source_commit_sha": source_commit,
-            "packaged_at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
+            "packaged_at": package_time.astimezone(dt.timezone.utc).isoformat(timespec="seconds"),
             "components": {
                 key: {
                     "component_id": manifest["component_id"],

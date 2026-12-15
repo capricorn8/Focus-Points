@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import datetime as dt
 import io
 import os
 import pathlib
@@ -523,17 +524,24 @@ class OfflineReleasePackageTests(unittest.TestCase):
             source_revision=self.commit,
             output=str(output),
         )
-        package.command_package(args, self.repo, self.cache)
+        package_time = dt.datetime(2026, 4, 5, 13, 47, 39, 123000,
+                                   tzinfo=dt.timezone(dt.timedelta(hours=5, minutes=30)))
+        with mock.patch.object(package, "capture_package_timestamp", return_value=package_time) as capture_time:
+            package.command_package(args, self.repo, self.cache)
+        capture_time.assert_called_once_with()
 
         self.assertTrue(output.is_file())
         manifest_path = pathlib.Path(str(output) + ".manifest.json")
         release_manifest = package.json.loads(manifest_path.read_text(encoding="utf-8"))
         self.assertEqual(release_manifest["source_commit_sha"], self.commit)
+        self.assertEqual(release_manifest["packaged_at"], "2026-04-05T08:17:39+00:00")
         self.assertEqual(release_manifest["validation"]["native_macos_runtime_validation"], "not performed")
         self.assertEqual(release_manifest["release_zip"]["sha256"], package.sha256_file(output))
 
         with zipfile.ZipFile(output) as archive:
             self.assertIsNone(archive.testzip())
+            self.assertEqual({info.date_time for info in archive.infolist()}, {(2026, 4, 5, 13, 47, 38)})
+            self.assertTrue(any(info.is_dir() for info in archive.infolist()))
             self.assertIn("focuspoints.lrplugin/FocusPoint.lua", archive.namelist())
             self.assertNotIn("focuspoints.lrplugin/UNTRACKED.lua", archive.namelist())
             self.assertNotIn("focuspoints.lrplugin/docs/guide.md", archive.namelist())
