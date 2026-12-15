@@ -245,6 +245,7 @@ jobs:
           python3 - <<'PY'
           import hashlib
           import os
+          import re
           import shutil
           import stat
           import subprocess
