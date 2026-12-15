@@ -1,14 +1,22 @@
 [CmdletBinding()]
 param(
-    [string]$OutputDirectory = (Join-Path $env:LOCALAPPDATA 'FocusPoints\ImageMagickExperiment\dist\windows-x86_64'),
-    [string]$DiagnosticsDirectory = (Join-Path $env:LOCALAPPDATA 'FocusPoints\ImageMagickExperiment\logs'),
+    [string]$OutputDirectory,
+    [string]$DiagnosticsDirectory,
     [string]$BaselineExecutable = '',
     [ValidateRange(1, 20)][int]$BenchmarkRuns = 5,
-    [switch]$KeepBuild
+    [switch]$KeepBuild,
+    [switch]$EnableOpenMP,
+    [switch]$EnableJpegSimd
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
+$Variant = @('A','B','C','D')[(2 * [int]$EnableOpenMP.IsPresent + [int]$EnableJpegSimd.IsPresent)]
+$Experiment = Join-Path $env:LOCALAPPDATA "FocusPoints\ImageMagickExperiment\$Variant"
+if (!$OutputDirectory) { $OutputDirectory = Join-Path $Experiment 'dist\windows-x86_64' }
+if (!$DiagnosticsDirectory) { $DiagnosticsDirectory = Join-Path $Experiment 'logs' }
+$NasmVersion = '2.16.03'
+$NasmSha = '3ee4782247bcb874378d02f7eab4e294a84d3d15f3f6ee2de2f47a46aa7226e6'
 $ImVersion = '7.1.2-37'
 $ImSha = 'cca061f7a353652c837f5d47c7aef95b33b41aa3583073a04e24620bba9cfe7f'
 $JpegVersion = '3.1.3'
@@ -254,6 +262,77 @@ function Test-MarkerColors {
     }
 }
 
+function Install-OpenMPRuntime {
+    param([string]$Destination)
+    # Use only the VS 2022 x64 release redistributable, never PATH or System32.
+    $Redist = Find-VisualStudioTool 'VC\Redist\MSVC'
+    $Candidates = @(Get-ChildItem -LiteralPath $Redist -Directory |
+        Where-Object Name -Match '^14\.\d+\.\d+$' |
+        Sort-Object { [version]$_.Name } -Descending |
+        ForEach-Object { Join-Path $_.FullName 'x64\Microsoft.VC143.OpenMP\vcomp140.dll' } |
+        Where-Object { Test-Path -LiteralPath $_ -PathType Leaf })
+    if (!$Candidates.Count) { throw "No VS 2022 x64 OpenMP redistributable under $Redist" }
+    $Source = $Candidates[0]
+    $Signature = Get-AuthenticodeSignature -LiteralPath $Source
+    if ($Signature.Status -ne 'Valid' -or $Signature.SignerCertificate.Subject -notmatch '(^|, )O=Microsoft Corporation(,|$)') {
+        throw "Unverified Microsoft OpenMP redistributable: $Source ($($Signature.Status))"
+    }
+    $Hash = (Get-FileHash -LiteralPath $Source).Hash
+    Copy-Item -LiteralPath $Source -Destination $Destination
+    if ((Get-FileHash -LiteralPath $Destination).Hash -ne $Hash) { throw 'OpenMP copy mismatch.' }
+    $Version = [Diagnostics.FileVersionInfo]::GetVersionInfo($Source).FileVersion
+    Write-BuildProgress "OpenMP source=$Source version=$Version SHA256=$Hash"
+    $Manifest.Runtime = @{ Bytes=(Get-Item -LiteralPath $Source).Length; Source=$Source; Version=$Version; SHA256=$Hash; Signer=$Signature.SignerCertificate.Subject }
+}
+
+function Test-LoadedOpenMP {
+    param([string]$Executable, [string]$Expected)
+    # Keep magick waiting for a JPEG on stdin until we have inspected its loader.
+    # An installed system DLL could otherwise mask a broken portable distribution.
+    $Process = [Diagnostics.Process]::new()
+    $Info = $Process.StartInfo
+    $Info.FileName = $Executable
+    $Info.WorkingDirectory = [IO.Path]::GetDirectoryName($Executable)
+    $Info.UseShellExecute = $false
+    $Info.RedirectStandardInput = $true
+    $Info.RedirectStandardOutput = $true
+    $Info.RedirectStandardError = $true
+    foreach ($Arg in 'jpeg:-','null:') { $Info.ArgumentList.Add($Arg) }
+    $Started = $false
+    try {
+        $Started = $Process.Start()
+        if (!$Started) { throw 'Cannot start OpenMP loader probe.' }
+        $Watch = [Diagnostics.Stopwatch]::StartNew()
+        do {
+            if ($Process.HasExited) { throw "OpenMP probe exited early: $($Process.ExitCode)" }
+            $Process.Refresh()
+            $Module = $Process.Modules | Where-Object ModuleName -EQ 'vcomp140.dll'
+            if ($Module) {
+                Write-BuildProgress "OpenMP loaded from $($Module.FileName)"
+                if ($Module.FileName -ne $Expected) { throw "Expected $Expected, loaded $($Module.FileName)" }
+                return $Module.FileName
+            }
+            Start-Sleep -Milliseconds 100
+        } while ($Watch.Elapsed.TotalSeconds -lt 15)
+        throw 'Timed out waiting for vcomp140.dll.'
+    } finally {
+        try {
+            if ($Started -and !$Process.HasExited) {
+                $Process.StandardInput.Close()
+                if (!$Process.WaitForExit(2000)) { $Process.Kill($true); [void]$Process.WaitForExit(5000) }
+            }
+        } finally { $Process.Dispose() }
+    }
+}
+
+function Test-JpegSimd {
+    param([string]$Header, [string]$Members, [bool]$Expected)
+    $Configured = $Header -match '(?m)^#define\s+WITH_SIMD\s+1\s*$'
+    $Assembled = $Members -match '(?i)jsimd_\w+_sse2\b'
+    Write-BuildProgress "JPEG SIMD requested=$Expected configured=$Configured SSE2 symbols=$Assembled"
+    if ($Configured -ne $Expected -or $Assembled -ne $Expected) { throw 'Static JPEG SIMD configuration mismatch.' }
+}
+
 function Test-Distribution {
     param([string]$Root, [string]$TestRoot, [string]$DumpBin)
     $Exe = Join-Path $Root 'bin\magick.exe'
@@ -261,7 +340,9 @@ function Test-Distribution {
     $Version = Invoke-MagickCapture $Exe @('-version')
     Write-Host $Version
     if ($Version -notmatch 'ImageMagick 7\.1\.2-37\b' -or $Version -notmatch '\bQ16\b' -or
-        $Version -match 'HDRI|OpenMP|OpenCL') { throw 'Unexpected ImageMagick build configuration.' }
+        $Version -match 'HDRI|OpenCL' -or ($Version -match '\bOpenMP\b') -ne $EnableOpenMP.IsPresent) { throw 'Unexpected ImageMagick build configuration.' }
+    $Manifest.ImageMagickVersionOutput = $Version
+    $Manifest.ResourceLimits = Invoke-MagickCapture $Exe @('-list','resource')
     $Formats = Invoke-MagickCapture $Exe @('-list', 'format')
     Write-Utf8 (Join-Path $DiagnosticsDirectory 'formats.txt') $Formats
     if ($Formats -notmatch '(?im)^\s*JPEG\*?\s+(?:JPEG\*?\s+)?rw[-+]?\s') {
@@ -279,24 +360,44 @@ function Test-Distribution {
         throw "Runtime configuration discovery did not report the staged bin directory: $Root"
     }
     Invoke-BuildStep ("Dependency inspection " + $Root) {
-        $Headers = (Invoke-LoggedProcess -Executable $DumpBin -Arguments @('/headers',$Exe) -TimeoutSeconds 120 -Capture -Quiet).Stdout
-        if ($Headers -notmatch '8664 machine \(x64\)') { throw 'Executable is not x86-64 PE.' }
-        $Imports = (Invoke-LoggedProcess -Executable $DumpBin -Arguments @('/dependents',$Exe) -TimeoutSeconds 120 -Capture -Quiet).Stdout
-        Write-Host $Imports
-        $Allowed = @('KERNEL32','USER32','ADVAPI32','GDI32','SHELL32','OLE32','OLEAUT32',
-            'COMDLG32','COMCTL32','WS2_32','MSIMG32','BCRYPT','DNSAPI','IPHLPAPI',
-            'GDIPLUS','URLMON','SHLWAPI','RPCRT4','WINMM','IMM32','VERSION','DWMAPI',
-            'UXTHEME','MSVCRT','UCRTBASE','NORMALIZ','CRYPT32','PSAPI','SETUPAPI',
-            'WINDOWSCODECS','WINHTTP','NETAPI32','WTSAPI32','COMBASE')
-        $Names = [regex]::Matches($Imports, '(?im)^\s+([a-z0-9_.-]+)\.dll\s*$')
-        if ($Names.Count -eq 0) { throw 'No PE imports were identified.' }
-        foreach ($Match in $Names) {
-            $Name = $Match.Groups[1].Value.ToUpperInvariant()
-            if ($Name -notin $Allowed -and $Name -notmatch '^(API|EXT)-MS-WIN-') {
-                throw "Unexpected non-system runtime dependency: $Name"
+        $Runtime = Join-Path (Split-Path $Exe) 'vcomp140.dll'
+        $Binaries = @($Exe)
+        if ((Test-Path -LiteralPath $Runtime -PathType Leaf) -ne $EnableOpenMP.IsPresent) {
+            throw "Unexpected OpenMP runtime layout: $Root"
+        }
+        if ($EnableOpenMP) {
+            if ((Get-FileHash -LiteralPath $Runtime).Hash -ne $Manifest.Runtime.SHA256) { throw 'OpenMP hash mismatch.' }
+            $Binaries += $Runtime
+        }
+        foreach ($Binary in $Binaries) {
+            $Headers = (Invoke-LoggedProcess -Executable $DumpBin -Arguments @('/headers',$Binary) -TimeoutSeconds 120 -Capture -Quiet).Stdout
+            if ($Headers -notmatch '8664 machine \(x64\)') { throw "Expected x64 PE: $Binary" }
+            $Imports = (Invoke-LoggedProcess -Executable $DumpBin -Arguments @('/dependents',$Binary) -TimeoutSeconds 120 -Capture -Quiet).Stdout
+            Write-Host $Imports
+            $Allowed = @('KERNEL32','USER32','ADVAPI32','GDI32','SHELL32','OLE32','OLEAUT32',
+                'COMDLG32','COMCTL32','WS2_32','MSIMG32','BCRYPT','DNSAPI','IPHLPAPI',
+                'GDIPLUS','URLMON','SHLWAPI','RPCRT4','WINMM','IMM32','VERSION','DWMAPI',
+                'UXTHEME','MSVCRT','UCRTBASE','NORMALIZ','CRYPT32','PSAPI','SETUPAPI',
+                'WINDOWSCODECS','WINHTTP','NETAPI32','WTSAPI32','COMBASE')
+            $Names = [regex]::Matches($Imports, '(?im)^\s+([a-z0-9_.-]+)\.dll\s*$')
+            if ($Names.Count -eq 0) { throw 'No PE imports were identified.' }
+            $Dependencies = @($Names | ForEach-Object { $_.Groups[1].Value.ToUpperInvariant() })
+            $Manifest.Dependencies[(Split-Path $Binary -Leaf)] = $Dependencies
+            $NeedsOpenMP = $Binary -eq $Exe -and $EnableOpenMP
+            if ($NeedsOpenMP) { $Allowed += 'VCOMP140' }
+            if (($Dependencies -contains 'VCOMP140') -ne $NeedsOpenMP) {
+                throw "Unexpected OpenMP import configuration for $Binary"
+            }
+            foreach ($Match in $Names) {
+                $Name = $Match.Groups[1].Value.ToUpperInvariant()
+                if ($Name -notin $Allowed -and $Name -notmatch '^(API|EXT)-MS-WIN-') {
+                    throw "Unexpected non-system runtime dependency: $Name"
+                }
             }
         }
-
+        if ($EnableOpenMP) {
+            $Manifest.LoadedRuntimePaths += (Test-LoadedOpenMP $Exe $Runtime)
+        }
     }
 
     New-Item -ItemType Directory -Force -Path $TestRoot | Out-Null
@@ -377,13 +478,26 @@ $script:NativeLog = Join-Path $DiagnosticsDirectory 'native-process.log'
 [IO.File]::WriteAllText($script:NativeLog, '')
 $Work = Join-Path ([IO.Path]::GetTempPath()) ('focuspoints-im-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $Work | Out-Null
+$ManifestPath = Join-Path $DiagnosticsDirectory "manifest-$Variant.json"
+$Manifest = [ordered]@{
+    Variant=$Variant; OpenMP=$EnableOpenMP.IsPresent; JpegSimd=$EnableJpegSimd.IsPresent
+    Commit=$env:GITHUB_SHA; Run=$env:GITHUB_RUN_ID; Attempt=$env:GITHUB_RUN_ATTEMPT; RunnerImage=$env:ImageVersion
+    ImageMagick=@{Version=$ImVersion; SHA256=$ImSha}
+    Jpeg=@{Version=$JpegVersion; SHA256=$JpegSha}
+    Configure=@{Version=$ConfigureVersion; SHA256=$ConfigureSha; TemplatesSHA256=$TemplatesSha}
+    Nasm=$null; Runtime=$null; Dependencies=@{}; LoadedRuntimePaths=@(); Status='Incomplete'
+}
 Start-Transcript -Path (Join-Path $DiagnosticsDirectory 'build.log') -Force | Out-Null
 try {
+    Write-BuildProgress "Variant $Variant OpenMP=$EnableOpenMP JPEG SIMD=$EnableJpegSimd"
     $MsBuild = Invoke-BuildStep 'Locate MSBuild' { Find-VisualStudioTool 'MSBuild\Current\Bin\amd64\MSBuild.exe' }
     $ToolsetRoot = Invoke-BuildStep 'Locate MSVC toolset' { Find-VisualStudioTool 'VC\Tools\MSVC' }
     $Toolset = Get-ChildItem -LiteralPath $ToolsetRoot -Directory | Sort-Object Name -Descending | Select-Object -First 1
     $DumpBin = Join-Path $Toolset.FullName 'bin\Hostx64\x64\dumpbin.exe'
     if (-not (Test-Path -LiteralPath $DumpBin)) { throw "dumpbin not found: $DumpBin" }
+    $Manifest.MSBuild = [Diagnostics.FileVersionInfo]::GetVersionInfo($MsBuild).FileVersion
+    $Manifest.Toolset = $Toolset.Name
+    $Manifest.Compiler = [Diagnostics.FileVersionInfo]::GetVersionInfo((Join-Path $Toolset.FullName 'bin\Hostx64\x64\cl.exe')).FileVersion
     $ImArchive = Join-Path $Work 'imagemagick.tar.xz'
     $JpegArchive = Join-Path $Work 'jpeg.tar.gz'
     $ConfigureArchive = Join-Path $Work 'files.zip'
@@ -400,6 +514,7 @@ try {
         if (-not (Test-Path -LiteralPath $Exe -PathType Leaf)) { throw "7-Zip not found: $Exe" }
         $Version = [Diagnostics.FileVersionInfo]::GetVersionInfo($Exe).FileVersion
         Write-BuildProgress "7-Zip path=$Exe version=$Version"
+        $Manifest.SevenZip = $Version
         return $Exe
     }
     Expand-SourceArchive 'ImageMagick' $ImArchive 'xz' "ImageMagick-$ImVersion"
@@ -416,13 +531,28 @@ try {
         Move-Item -LiteralPath (Join-Path $Work "libjpeg-turbo-$JpegVersion") -Destination (Join-Path $Work 'jpeg-source')
     }
 
+    $SimdArgs = @('-DWITH_SIMD=FALSE')
+    if ($EnableJpegSimd) {
+        $NasmArchive = Join-Path $Work "nasm-$NasmVersion-win64.zip"
+        Get-PinnedDownload "https://www.nasm.us/pub/nasm/releasebuilds/$NasmVersion/win64/nasm-$NasmVersion-win64.zip" $NasmArchive $NasmSha
+        $Nasm = Join-Path $Work "nasm-$NasmVersion\nasm.exe"
+        Invoke-BuildStep 'Extract and check NASM' {
+            Invoke-Checked $SevenZip @('x','-tzip','-y','-bd',"-o$Work",$NasmArchive) 300
+            $Banner = (Invoke-LoggedProcess $Nasm @('-v') 30 -Capture).Stdout.Trim()
+            if (!$Banner.StartsWith("NASM version $NasmVersion ")) { throw "Unexpected NASM: $Banner" }
+            $Manifest.Nasm = @{Version=$Banner; SHA256=$NasmSha; Path=$Nasm}
+        }
+        $SimdArgs = @('-DWITH_SIMD=TRUE','-DREQUIRE_SIMD=TRUE',"-DCMAKE_ASM_NASM_COMPILER=$($Nasm.Replace('\','/'))")
+    }
     $JpegInstall = Join-Path $Work 'jpeg-install'
     $JpegBuild = Join-Path $Work 'jpeg-build'
     Invoke-BuildStep 'Configure libjpeg-turbo' {
-        Invoke-Checked 'cmake' @('-S',(Join-Path $Work 'jpeg-source'),'-B',$JpegBuild,
+        $CmakeArgs = @('-S',(Join-Path $Work 'jpeg-source'),'-B',$JpegBuild,
             '-G','Visual Studio 17 2022','-A','x64',"-DCMAKE_INSTALL_PREFIX=$JpegInstall",
             '-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded','-DCMAKE_POLICY_DEFAULT_CMP0091=NEW',
-            '-DENABLE_SHARED=FALSE','-DENABLE_STATIC=TRUE','-DWITH_SIMD=FALSE','-DWITH_TURBOJPEG=FALSE') 600
+            '-DENABLE_SHARED=FALSE','-DENABLE_STATIC=TRUE','-DWITH_TURBOJPEG=FALSE') + $SimdArgs
+        $Manifest.Jpeg.CMakeArguments = $CmakeArgs
+        Invoke-Checked 'cmake' $CmakeArgs 600
     }
     Invoke-BuildStep 'Compile libjpeg-turbo' {
         Invoke-Checked 'cmake' @('--build',$JpegBuild,'--config','Release','--parallel') 1800
@@ -433,6 +563,14 @@ try {
     $JpegLibs = @(Get-ChildItem (Join-Path $JpegInstall 'lib') -Filter '*jpeg*.lib' -File)
     if ($JpegLibs.Count -ne 1) { throw 'Expected exactly one installed static JPEG library.' }
     if (-not (Test-Path (Join-Path $JpegInstall 'include\jpeglib.h'))) { throw 'JPEG headers missing.' }
+
+    Invoke-BuildStep 'Verify static JPEG SIMD' {
+        $Header = [IO.File]::ReadAllText((Join-Path $JpegInstall 'include\jconfig.h'))
+        $Members = (Invoke-LoggedProcess $DumpBin @('/linkermember:1',$JpegLibs[0].FullName) 120 -Quiet -Capture).Stdout
+        Test-JpegSimd $Header $Members $EnableJpegSimd.IsPresent
+        $Manifest.Jpeg.VerifiedSimd = $EnableJpegSimd.IsPresent
+        $Manifest.Jpeg.StaticLibrarySHA256 = (Get-FileHash -LiteralPath $JpegLibs[0].FullName).Hash
+    }
 
     Invoke-BuildStep 'Generate Visual Studio projects' {
         # The upstream generator expects the historical LICENSE name and some
@@ -450,8 +588,11 @@ try {
             New-Item -ItemType Directory -Force -Path (Join-Path $Work $Directory) | Out-Null
         }
         Write-Utf8 (Join-Path $Work 'Configure\Configs\oss-fuzz\Config.txt') ("[FUZZ]" + [Environment]::NewLine + [Environment]::NewLine + "[OPTIONAL]" + [Environment]::NewLine)
-        Invoke-LoggedProcess -Executable $ConfigureExe -Arguments @('-noWizard','-x64','-static',
-            '-linkRuntime','-Q16','-noHdri','-noOpenMP','-noDpc','-VS2022','-onlyMagick') -TimeoutSeconds 600 -WorkingDirectory (Split-Path $ConfigureExe)
+        $ConfigureArgs = @('-noWizard','-x64','-static',
+            '-linkRuntime','-Q16','-noHdri','-noOpenMP','-noDpc','-VS2022','-onlyMagick')
+        if ($EnableOpenMP) { $ConfigureArgs = @($ConfigureArgs -ne '-noOpenMP') }
+        $Manifest.Configure.Arguments = $ConfigureArgs
+        Invoke-LoggedProcess -Executable $ConfigureExe -Arguments $ConfigureArgs -TimeoutSeconds 600 -WorkingDirectory (Split-Path $ConfigureExe)
     }
     Invoke-BuildStep 'Configure ImageMagick projects' {
         # The generator has no noOpenCL switch. Disable its generated OpenCL define.
@@ -492,6 +633,9 @@ try {
         foreach ($Project in $Projects) {
             $Text = [IO.File]::ReadAllText($Project.FullName)
             if ($Text -notmatch '>MultiThreaded</RuntimeLibrary>') { throw "Expected static CRT in $($Project.FullName)" }
+            if (!$Text.Contains("<OpenMPSupport>$($EnableOpenMP.IsPresent.ToString().ToLowerInvariant())</OpenMPSupport>")) {
+                throw "Unexpected OpenMP setting in $($Project.Name)"
+            }
             $Text = $Text.Replace('%(AdditionalIncludeDirectories)', '$(SolutionDir)jpeg-install\include;%(AdditionalIncludeDirectories)')
             if ($Project.Name -eq 'CORE_coders.vcxproj') {
                 # Without BZLIB, LZMA and ZLIB, three MIFF compression switches
@@ -524,6 +668,7 @@ try {
         if (-not (Test-Path -LiteralPath $BuiltExe)) { throw "Built executable missing: $BuiltExe" }
         New-Item -ItemType Directory -Path $StageBin -Force | Out-Null
         Copy-Item -LiteralPath $BuiltExe -Destination $StageBin
+        if ($EnableOpenMP) { Install-OpenMPRuntime (Join-Path $StageBin 'vcomp140.dll') }
         Get-ChildItem -LiteralPath $BuiltBin -File | Where-Object {
             $_.Extension -in @('.xml','.icc') -and $_.Name -ne 'type-ghostscript.xml'
         } | Copy-Item -Destination $StageBin
@@ -547,6 +692,9 @@ try {
     }
     $ExeSize = (Get-Item (Join-Path $StageBin 'magick.exe')).Length
     $TotalSize = (Get-ChildItem -LiteralPath $OutputDirectory -Recurse -File | Measure-Object Length -Sum).Sum
+    $Manifest.ExecutableSHA256 = (Get-FileHash -LiteralPath (Join-Path $StageBin 'magick.exe')).Hash
+    $Manifest.ExecutableBytes = $ExeSize
+    $Manifest.DistributionBytes = $TotalSize
     Write-BuildProgress "Staged executable bytes: $ExeSize; distribution bytes: $TotalSize"
     # Hide the build tree so discovery cannot accidentally use build resources.
     $Hidden = $Work + '-hidden'
@@ -585,7 +733,7 @@ try {
     Invoke-BuildStep 'Create distribution archive and size report' {
         $ExeSize = (Get-Item (Join-Path $StageBin 'magick.exe')).Length
         $TotalSize = (Get-ChildItem -LiteralPath $OutputDirectory -Recurse -File | Measure-Object Length -Sum).Sum
-        $Archive = Join-Path (Split-Path $OutputDirectory) 'ImageMagick-windows-x86_64-experimental.zip'
+        $Archive = Join-Path (Split-Path $OutputDirectory) "ImageMagick-windows-x86_64-$Variant.zip"
         if (Test-Path -LiteralPath $Archive) { throw "Archive already exists: $Archive" }
         Compress-Archive -Path $OutputDirectory -DestinationPath $Archive -CompressionLevel Optimal
         Write-Host "Experimental executable bytes: $ExeSize; distribution bytes: $TotalSize; ZIP bytes: $((Get-Item $Archive).Length)"
@@ -595,18 +743,29 @@ try {
         Compress-Archive -LiteralPath $BaselineRoot -DestinationPath $BaselineZip -CompressionLevel Optimal
         Write-Host "Baseline executable bytes: $((Get-Item -LiteralPath $BaselineExecutable).Length); directory bytes: $BaselineBytes; ZIP bytes: $((Get-Item $BaselineZip).Length)"
         Remove-Item -LiteralPath $BaselineZip -Force
+        $Manifest.ArchiveBytes = (Get-Item -LiteralPath $Archive).Length
+        $Manifest.ArchiveSHA256 = (Get-FileHash -LiteralPath $Archive).Hash
         Write-Host "Validated archive: $Archive"
     }
+    $Manifest.Status = 'Validated'
+} catch {
+    $Manifest.Status = 'Failed'
+    $Manifest.Error = $_.Exception.Message
+    throw
 } finally {
     try {
-        if (-not $KeepBuild -and (Test-Path -LiteralPath $Work)) {
-            $TempRoot = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\') + '\'
-            $FullWork = [IO.Path]::GetFullPath($Work)
-            if (-not $FullWork.StartsWith($TempRoot, [StringComparison]::OrdinalIgnoreCase) -or
-                (Split-Path $FullWork -Leaf) -notmatch '^focuspoints-im-[0-9a-f]{32}(-hidden)?$') {
-                throw "Refusing to remove unexpected build directory: $FullWork"
+        Write-Utf8 $ManifestPath ($Manifest | ConvertTo-Json -Depth 8)
+    } finally {
+        try {
+            if (-not $KeepBuild -and (Test-Path -LiteralPath $Work)) {
+                $TempRoot = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\') + '\'
+                $FullWork = [IO.Path]::GetFullPath($Work)
+                if (-not $FullWork.StartsWith($TempRoot, [StringComparison]::OrdinalIgnoreCase) -or
+                    (Split-Path $FullWork -Leaf) -notmatch '^focuspoints-im-[0-9a-f]{32}(-hidden)?$') {
+                    throw "Refusing to remove unexpected build directory: $FullWork"
+                }
+                Invoke-BuildStep 'Clean build workspace' { Remove-Item -LiteralPath $FullWork -Recurse -Force }
             }
-            Invoke-BuildStep 'Clean build workspace' { Remove-Item -LiteralPath $FullWork -Recurse -Force }
-        }
-    } finally { Stop-Transcript | Out-Null }
+        } finally { Stop-Transcript | Out-Null }
+    }
 }
