@@ -430,6 +430,14 @@ try {
         # The upstream generator expects the historical LICENSE name and some
         # directories absent from release tarballs. Its optional fuzz project is unused.
         Copy-Item (Join-Path $Work 'ImageMagick\LICENSE.md') (Join-Path $Work 'ImageMagick\LICENSE')
+        # The release tarball stores the tagged repository's ImageMagick.ico
+        # as www/image/wand.ico. Restore the path used by utilities/ImageMagick.rc.
+        $WandIcon = Join-Path $Work 'ImageMagick\www\image\wand.ico'
+        $AppIcon = Join-Path $Work 'ImageMagick\ImageMagick.ico'
+        Copy-Item -LiteralPath $WandIcon -Destination $AppIcon
+        if ((Get-FileHash -LiteralPath $AppIcon -Algorithm SHA256).Hash -ne 'd28bd1f9c03f4a52f4c8968132cd319d7351bc95e6399965852d998378dd4419') {
+            throw "Unexpected ImageMagick $ImVersion Windows icon: $AppIcon"
+        }
         foreach ($Directory in @('Artifacts\config','Artifacts\license','ImageMagick\MagickWand\tests')) {
             New-Item -ItemType Directory -Force -Path (Join-Path $Work $Directory) | Out-Null
         }
