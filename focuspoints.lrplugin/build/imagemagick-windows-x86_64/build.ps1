@@ -237,17 +237,20 @@ function Test-MarkerColors {
         @{X=160;Y=120;RGB=@(255,255,0)},
         @{X=420;Y=85;RGB=@(0,0,255)}
     )) {
-        $Crop = '1x1+' + $Sample.X + '+' + $Sample.Y
-        $Pixel = Invoke-MagickCapture $Executable @($Image,'-crop',$Crop,'+repage','-depth','8','txt:-')
-        if ($Pixel -notmatch '#([0-9a-fA-F]{6})') { throw "Cannot read marker pixel: $Pixel" }
-        $Hex = $Matches[1]
+        # identify -format decodes the JPEG and evaluates the pixel. Neither TXT nor
+        # INFO is registered in the minimal build.
+        $Point = "$($Sample.X),$($Sample.Y)"
+        $Hex = Invoke-MagickCapture $Executable @('identify','-format',"%[hex:p{$Point}]",$Image)
+        if ($Hex -notmatch '^[0-9a-fA-F]{6}$') {
+            throw "Cannot read marker pixel at $Point in $Image (expected six RGB hex digits, got '$Hex')"
+        }
         for ($Channel = 0; $Channel -lt 3; $Channel++) {
             $Value = [Convert]::ToInt32($Hex.Substring($Channel * 2, 2), 16)
             if ([math]::Abs($Value - $Sample.RGB[$Channel]) -gt 65) {
-                throw "Unexpected marker color at $Crop : $Hex"
+                throw "Unexpected marker color at $Point : $Hex"
             }
         }
-        Write-Host "Marker color at $Crop : $Hex"
+        Write-Host "Marker color at $Point : $Hex"
     }
 }
 
@@ -264,7 +267,12 @@ function Test-Distribution {
     if ($Formats -notmatch '(?im)^\s*JPEG\*?\s+(?:JPEG\*?\s+)?rw[-+]?\s') {
         throw 'JPEG read/write capability was not reported.'
     }
-    Write-Utf8 (Join-Path $DiagnosticsDirectory 'delegates.txt') (Invoke-MagickCapture $Exe @('-list', 'delegate'))
+    $Delegates = Invoke-MagickCapture $Exe @('-list', 'delegate')
+    Write-Utf8 (Join-Path $DiagnosticsDirectory 'delegates.txt') $Delegates
+    if ($Version -notmatch '(?im)^Delegates \(built-in\):\s+jpeg\s*$' -or
+        $Formats -match '(?im)^\s*(?:PS[23]?|EPS\w*|PDF)\*?\s' -or $Delegates -match 'gswin(?:32|64)c|@PSDelegate@') {
+        throw 'Unexpected delegate or PostScript support in minimal build.'
+    }
     $Config = Invoke-MagickCapture $Exe @('-list', 'configure')
     Write-Utf8 (Join-Path $DiagnosticsDirectory 'configure-runtime.txt') $Config
     if ($Config.IndexOf((Join-Path $Root 'bin'), [StringComparison]::OrdinalIgnoreCase) -lt 0) {
@@ -455,6 +463,16 @@ try {
         $HeaderText += [Environment]::NewLine + '#define MAGICKCORE_JPEG_DELEGATE 1' + [Environment]::NewLine
         Write-Utf8 $Header $HeaderText
 
+        # GetMagickDelegates assumes Windows alone implies gslib and ps.
+        # Keep the actual GS/DPS checks without changing Windows support.
+        $VersionSource = Join-Path $Work 'ImageMagick\MagickCore\version.c'
+        $VersionText = [IO.File]::ReadAllText($VersionSource)
+        $WindowsFallback = ' \|\| (?:\\\r?\n +)?defined\(MAGICKCORE_WINDOWS_SUPPORT\)(?=\r?\n +" (?:gslib|ps)")'
+        if ([regex]::Matches($VersionText, $WindowsFallback).Count -ne 2) {
+            throw 'Unexpected Windows delegate reporting in version.c'
+        }
+        Write-Utf8 $VersionSource ($VersionText -replace $WindowsFallback, '')
+
         # Restrict the static coder registry to the formats used by the plugin
         # and the smoke tests. Keep upstream license text in the generated copy.
         $CoderList = Join-Path $Work 'ImageMagick\coders\coders-list.h'
@@ -506,8 +524,20 @@ try {
         if (-not (Test-Path -LiteralPath $BuiltExe)) { throw "Built executable missing: $BuiltExe" }
         New-Item -ItemType Directory -Path $StageBin -Force | Out-Null
         Copy-Item -LiteralPath $BuiltExe -Destination $StageBin
-        Get-ChildItem -LiteralPath $BuiltBin -File | Where-Object { $_.Extension -in @('.xml','.icc') } |
-            Copy-Item -Destination $StageBin
+        Get-ChildItem -LiteralPath $BuiltBin -File | Where-Object {
+            $_.Extension -in @('.xml','.icc') -and $_.Name -ne 'type-ghostscript.xml'
+        } | Copy-Item -Destination $StageBin
+        # Omit external Ghostscript commands and the matching font map.
+        $DelegateFile = Join-Path $StageBin 'delegates.xml'
+        $DelegateText = [IO.File]::ReadAllText($DelegateFile)
+        $DelegateText = $DelegateText -replace '(?m)^[ \t]*<delegate [^>\r\n]*@PSDelegate@[^>\r\n]*/>\r?\n?', ''
+        if ($DelegateText.Contains('@PSDelegate@')) { throw 'Unresolved Ghostscript commands.' }
+        Write-Utf8 $DelegateFile $DelegateText
+        $TypeFile = Join-Path $StageBin 'type.xml'
+        $TypeText = [IO.File]::ReadAllText($TypeFile)
+        $TypeText = $TypeText.Replace('<include file="type-ghostscript.xml"/>','')
+        if ($TypeText.Contains('type-ghostscript.xml')) { throw 'Unresolved Ghostscript font map.' }
+        Write-Utf8 $TypeFile ($TypeText.Replace('<!ELEMENT typemap (type)+>', '<!ELEMENT typemap (type)*>'))
         Copy-Item (Join-Path $Work 'ImageMagick\LICENSE.md') (Join-Path $OutputDirectory 'LICENSE-ImageMagick.md')
         Copy-Item (Join-Path $Work 'jpeg-source\LICENSE.md') (Join-Path $OutputDirectory 'LICENSE-libjpeg-turbo.md')
         Copy-Item (Join-Path $Work 'jpeg-source\README.ijg') (Join-Path $OutputDirectory 'README.ijg')
@@ -515,6 +545,9 @@ try {
             [Environment]::NewLine + "This software is based in part on the work of the Independent JPEG Group." +
             [Environment]::NewLine + "See the accompanying ImageMagick and libjpeg-turbo licenses and README.ijg." + [Environment]::NewLine)
     }
+    $ExeSize = (Get-Item (Join-Path $StageBin 'magick.exe')).Length
+    $TotalSize = (Get-ChildItem -LiteralPath $OutputDirectory -Recurse -File | Measure-Object Length -Sum).Sum
+    Write-BuildProgress "Staged executable bytes: $ExeSize; distribution bytes: $TotalSize"
     # Hide the build tree so discovery cannot accidentally use build resources.
     $Hidden = $Work + '-hidden'
     Move-Item -LiteralPath $Work -Destination $Hidden
