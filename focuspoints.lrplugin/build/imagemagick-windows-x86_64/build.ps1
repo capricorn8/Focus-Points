@@ -467,6 +467,18 @@ try {
             $Text = [IO.File]::ReadAllText($Project.FullName)
             if ($Text -notmatch '>MultiThreaded</RuntimeLibrary>') { throw "Expected static CRT in $($Project.FullName)" }
             $Text = $Text.Replace('%(AdditionalIncludeDirectories)', '$(SolutionDir)jpeg-install\include;%(AdditionalIncludeDirectories)')
+            if ($Project.Name -eq 'CORE_coders.vcxproj') {
+                # Without BZLIB, LZMA and ZLIB, three MIFF compression switches
+                # contain only default: break. Keep /WX for all other warnings.
+                $MiffItem = '<ClCompile Include="$(SolutionDir)ImageMagick\coders\miff.c" />'
+                if ($Text.IndexOf($MiffItem) -lt 0 -or $Text.IndexOf($MiffItem) -ne $Text.LastIndexOf($MiffItem)) {
+                    throw 'Expected exactly one generated miff.c compile item.'
+                }
+                $MiffCompile = $MiffItem.Replace(' />', '>') +
+                    '<DisableSpecificWarnings Condition="''$(Configuration)''==''Release''">4065;%(DisableSpecificWarnings)</DisableSpecificWarnings>' +
+                    '</ClCompile>'
+                $Text = $Text.Replace($MiffItem, $MiffCompile)
+            }
             if ($Project.Name -eq 'APP_magick.vcxproj') {
                 $Text = $Text.Replace('%(AdditionalDependencies)', ('$(SolutionDir)jpeg-install\lib\' + $JpegLibs[0].Name + ';%(AdditionalDependencies)'))
             }
