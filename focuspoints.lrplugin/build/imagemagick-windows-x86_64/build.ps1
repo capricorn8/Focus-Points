@@ -144,6 +144,23 @@ function Invoke-Checked {
     Invoke-LoggedProcess -Executable $Executable -Arguments $Arguments -TimeoutSeconds $TimeoutSeconds
 }
 
+function Expand-SourceArchive {
+    param([string]$Name, [string]$Archive, [string]$Format, [string]$SourceDirectory)
+
+    # Keep binary TAR data out of the line-oriented process logger.
+    $TarPath = Join-Path $Work ([IO.Path]::GetFileNameWithoutExtension($Archive))
+    Invoke-BuildStep "Decompress $Name source ($Format)" {
+        Invoke-Checked $SevenZip @('x',"-t$Format",'-y','-bd',"-o$Work",$Archive) 300
+        if (-not (Test-Path -LiteralPath $TarPath -PathType Leaf)) { throw "Missing TAR: $TarPath" }
+    }
+    Invoke-BuildStep "Extract $Name source (tar)" {
+        Invoke-Checked $SevenZip @('x','-ttar','-y','-bd',"-o$Work",$TarPath) 600
+        if (-not (Test-Path -LiteralPath (Join-Path $Work $SourceDirectory) -PathType Container)) {
+            throw "Missing source directory: $SourceDirectory"
+        }
+    }
+}
+
 function Get-PinnedDownload {
     param([string]$Uri, [string]$Path, [string]$Sha256)
     $Name = Split-Path $Path -Leaf
@@ -370,12 +387,15 @@ try {
     Get-PinnedDownload "$ConfigureBase/Configure.Release.x64.exe" $ConfigureExe $ConfigureSha
     Get-PinnedDownload "$ConfigureBase/files.zip" $ConfigureArchive $TemplatesSha
 
-    Invoke-BuildStep 'Extract ImageMagick source' {
-        Invoke-Checked 'tar.exe' @('-xf',$ImArchive,'-C',$Work) 600
+    $SevenZip = Invoke-BuildStep 'Identify 7-Zip' {
+        $Exe = Join-Path $env:ProgramFiles '7-Zip\7z.exe'
+        if (-not (Test-Path -LiteralPath $Exe -PathType Leaf)) { throw "7-Zip not found: $Exe" }
+        $Version = [Diagnostics.FileVersionInfo]::GetVersionInfo($Exe).FileVersion
+        Write-BuildProgress "7-Zip path=$Exe version=$Version"
+        return $Exe
     }
-    Invoke-BuildStep 'Extract libjpeg-turbo source' {
-        Invoke-Checked 'tar.exe' @('-xf',$JpegArchive,'-C',$Work) 600
-    }
+    Expand-SourceArchive 'ImageMagick' $ImArchive 'xz' "ImageMagick-$ImVersion"
+    Expand-SourceArchive 'libjpeg-turbo' $JpegArchive 'gzip' "libjpeg-turbo-$JpegVersion"
     Invoke-BuildStep 'Extract Visual Studio templates' {
         $Destination = (Split-Path $ConfigureExe).Replace("'", "''")
         $ArchivePath = $ConfigureArchive.Replace("'", "''")
