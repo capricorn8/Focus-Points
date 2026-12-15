@@ -475,7 +475,9 @@ try {
     }
     $Solution = Join-Path $Work 'IM7.Static.x64.sln'
     Invoke-BuildStep 'Compile ImageMagick' {
-        Invoke-Checked $MsBuild @($Solution,'/t:APP_magick','/m','/p:Configuration=Release','/p:Platform=x64','/verbosity:normal','/nodeReuse:false','/nologo') 5400
+        # Use the solution folder so MSBuild selects the app and follows its
+        # ProjectReferences with SolutionDir set, instead of forwarding a custom target.
+        Invoke-Checked $MsBuild @($Solution,'/t:Applications\APP_magick','/m','/p:Configuration=Release','/p:Platform=x64','/verbosity:normal','/nodeReuse:false','/nologo') 5400
     }
     $BuiltBin = Join-Path $Work 'Artifacts\bin'
     $BuiltExe = Join-Path $BuiltBin 'magick.exe'
