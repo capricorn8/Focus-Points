@@ -28,7 +28,7 @@ from pathlib import Path, PurePosixPath
 REPOSITORY = "capricorn8/Focus-Points"
 BRANCH = "v4_mask"
 SCHEMA_VERSION = 2
-DEFAULT_CACHE = Path(r"D:\Focus-Points-ReleaseCache")
+DEFAULT_CACHE = Path(r"D:\GitHub\Focus-Points-ReleaseCache")
 SUPPORTED_WORKFLOW_EVENTS = ("push", "workflow_dispatch")
 MAX_ARCHIVE_MEMBERS = 250_000
 MAX_TOTAL_UNCOMPRESSED = 80 * 1024**3

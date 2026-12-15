@@ -586,6 +586,19 @@ class OfflineReleasePackageTests(unittest.TestCase):
         self.assertFalse(output.exists())
         self.assertFalse(pathlib.Path(str(output) + ".manifest.json").exists())
 
+class CacheLocationTests(unittest.TestCase):
+    def test_default_and_explicit_cache_override(self) -> None:
+        self.assertEqual(package.DEFAULT_CACHE, pathlib.Path(r"D:\GitHub\Focus-Points-ReleaseCache"))
+        with tempfile.TemporaryDirectory() as temp:
+            root = pathlib.Path(temp).resolve()
+            repo = root / "repo"
+            override = root / "custom cache"
+            args = package.build_parser().parse_args(["list", "--cache-dir", str(override)])
+            self.assertEqual(package.cache_root_from_args(args.cache_dir, repo), override)
+            with mock.patch.object(package, "DEFAULT_CACHE", root / "default cache"):
+                self.assertEqual(package.cache_root_from_args(None, repo), root / "default cache")
+
+
 class WorkflowEventValidationTests(unittest.TestCase):
     def make_client(self, event: str) -> package.GitHubClient:
         component = package.COMPONENTS["windows-focusmask"]
