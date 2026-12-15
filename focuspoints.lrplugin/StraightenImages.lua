@@ -1,6 +1,3 @@
-local debug   = false
-local Require = require "Require".path ("../debuggingtoolkit.lrdevplugin")
-local Debug   = require "Debug".init ()
 --[[
   Copyright © 2026 Karsten Gieselmann
 
@@ -53,8 +50,6 @@ local prefs   = LrPrefs.prefsForPlugin( nil )
   and applies an according correction via Lightroom's CropAngle setting
 ------------------------------------------------------------------------------]]
 local function straightenImages()
-
-  if debug then Debug.pauseIfAsked() end
 
   local catalog = LrApplication.activeCatalog()
 
@@ -290,7 +285,6 @@ local function straightenImages()
 
 end
 
-
-LrTasks.startAsyncTask(Debug.showErrors( straightenImages ))
+LrTasks.startAsyncTask( straightenImages )
 
 return StraightenImages
