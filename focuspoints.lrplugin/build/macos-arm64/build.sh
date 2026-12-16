@@ -96,6 +96,79 @@ if [[ ! -x "$PROCESSOR" ]]; then
   exit 1
 fi
 
+# PyInstaller signs individual Mach-O files before assembling the framework.
+# Seal the final bundle once. Never repair signatures in the extraction test.
+check_signatures() {
+  "$VENV_PYTHON" - "$1" "$2" <<'PY'
+from pathlib import Path
+import subprocess
+import sys
+
+root = Path(sys.argv[1])
+stage = sys.argv[2]
+framework = root / "_internal/Python.framework"
+versions = framework / "Versions"
+version = versions / f"{sys.version_info.major}.{sys.version_info.minor}"
+binary = version / "Python"
+processor = root / "FocusMaskProcessor"
+
+
+def codesign(action, path, *options):
+    result = subprocess.run(["/usr/bin/codesign", *options, path])
+    if result.returncode:
+        raise SystemExit(f"{stage}: {action} failed for {path} (exit {result.returncode})")
+
+
+for directory in (framework, versions, version, version / "Resources"):
+    if directory.is_symlink() or not directory.is_dir():
+        raise SystemExit(f"{stage}: expected framework directory at {directory}")
+for path in (binary, version / "Resources/Info.plist"):
+    if path.is_symlink() or not path.is_file():
+        raise SystemExit(f"{stage}: missing framework file at {path}")
+for link, target in (
+    (versions / "Current", version),
+    (framework / "Python", binary),
+    (framework / "Resources", version / "Resources"),
+    (root / "_internal/Python", binary),
+):
+    if not link.is_symlink() or link.resolve() != target.resolve():
+        raise SystemExit(f"{stage}: expected {link} to resolve to {target}")
+
+if stage == "staged":
+    print(f"Ad-hoc signing {version}", flush=True)
+    codesign("framework signing", version, "--force", "--sign", "-", "--timestamp=none")
+
+seal = version / "_CodeSignature/CodeResources"
+if not seal.is_file() or not seal.stat().st_size:
+    raise SystemExit(f"{stage}: missing or empty framework resource seal at {seal}")
+
+
+def verify(path):
+    codesign("signature verification", path, "--verify", "--deep", "--strict", "--verbose=4")
+
+
+# Keep Python in its framework context. Check real files once, skipping aliases.
+for path in (processor, framework, version, binary):
+    verify(path)
+
+# Thin and universal Mach-O headers, both widths and byte orders.
+magic = {"cffaedfe", "cefaedfe", "feedface", "feedfacf",
+         "cafebabe", "cafebabf", "bebafeca", "bfbafeca"}
+count = 0
+for path in sorted(root.rglob("*")):
+    if path.is_symlink() or not path.is_file() or path in (processor, binary):
+        continue
+    with path.open("rb") as stream:
+        header = stream.read(4).hex()
+    if header in magic or path.suffix in (".so", ".dylib"):
+        verify(path)
+        count += 1
+print(f"{stage}: verified processor, Python framework, version, binary and {count} other native files")
+PY
+}
+
+check_signatures "$OUTPUT_ROOT" staged
+
 SMOKE_ROOT="$BUILD_ROOT/smoke output"
 MARKER_TEST_ROOT="$SMOKE_ROOT/marker test"
 WORKING_DIR="$BUILD_ROOT/working directory outside plugin root"
@@ -228,6 +301,7 @@ if [[ ! -x "$ARCHIVE_EXECUTABLE" ]]; then
   echo "The downloadable archive did not preserve the executable permission." >&2
   exit 1
 fi
+check_signatures "$ARCHIVE_TEST_ROOT/macos-arm64" extracted
 ARCHIVE_MARKER_TEST_ROOT="$BUILD_ROOT/archive marker test"
 (
   cd "$WORKING_DIR"

@@ -54,6 +54,26 @@ The run ID is the numeric identifier at the end of the workflow run's URL, not t
 
 Component artifacts are retained for 30 days. Expired artifacts require a new build.
 
+### macOS Focus Mask Processor signatures
+
+PyInstaller signs the individual native files, but the assembled Python framework
+also needs a resource seal for its `Resources/Info.plist`. After copying the
+finished onedir tree and before the CLI tests, `macos-arm64/build.sh` checks the
+framework layout and links, then runs `codesign --force --sign - --timestamp=none`
+on `_internal/Python.framework/Versions/<major.minor>` using the build Python
+version. Complete any framework edits before this step.
+
+The build requires a nonempty `_CodeSignature/CodeResources` in that version and
+runs `codesign --verify --deep --strict --verbose=4` on the launcher, framework,
+version directory, Python binary in place and every other bundled Mach-O file.
+It repeats these checks after TAR extraction before running the relocated marker
+test. Never re-sign the extracted copy or verify a detached copy of Python.
+The experimental signature workflow can also test the final plugin ZIP.
+
+Ad-hoc signing verifies integrity without establishing an identified developer
+or providing notarization. Gatekeeper can still reject a quarantined download.
+Evaluate that separately on the acceptance-test Mac.
+
 ## 4. Generate the release package
 
 1. Open the repository's `Actions` tab.
