@@ -1541,7 +1541,7 @@ function FocusPointPrefs.genSectionsForBottomOfDialog( f, propertyTable )
         f:row {
           spacing = 0,
           f:static_text {
-            title = "Retain Dialog Changes. Save Quality, Sensitivity, Color, Opacity, and Show Focus Points when closing the Focus Mask dialog.\nThese values will be restored the next time it is opened.",
+            title = "Retain Dialog Changes. Save Quality, Sensitivity, and Color changes when closing the Focus Mask dialog.\nThese values will be restored the next time it is opened.",
           },
         },
       },
