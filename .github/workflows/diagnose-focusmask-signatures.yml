@@ -1,0 +1,73 @@
+name: Diagnose macOS FocusMaskProcessor signatures
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  diagnose:
+    if: github.ref == 'refs/heads/v4_mask'
+    runs-on: macos-15
+    timeout-minutes: 90
+    env:
+      DIAG_TOOL: ${{ github.workspace }}/tools/diagnose_macos_signatures.py
+      DIAG_SOURCE: ${{ github.workspace }}/focuspoints.lrplugin/build/macos-arm64
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12.10"
+          architecture: arm64
+
+      - name: Record environment and instrument temporary build script
+        run: |
+          set -euo pipefail
+          PROBE="$RUNNER_TEMP/framework-probe"
+          mkdir -p "$PROBE/logs"
+          echo "PROBE=$PROBE" >> "$GITHUB_ENV"
+          [[ "$(uname -m)" == arm64 ]]
+          [[ "$(sw_vers -productVersion | cut -d. -f1)" -ge 15 ]]
+          { sw_vers; uname -a; git rev-parse HEAD; python3 -VV; } | tee "$PROBE/logs/system.txt"
+          python3 "$DIAG_TOOL" instrument
+          bash -n "$PROBE/observed.sh"
+          cp "$PROBE/observed.sh" "$PROBE/logs/observed.sh"
+
+      - name: Retrieve pinned PRE1 comparison artifacts when available
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 "$DIAG_TOOL" download
+
+      - name: Observe original Python, PyInstaller output, staging and TAR round trip
+        if: always() && !cancelled()
+        run: |
+          set -euo pipefail
+          export DIAG_PY="$(command -v python3)"
+          bash "$PROBE/observed.sh" "$DIAG_PY" 2>&1 | tee "$PROBE/logs/build.log"
+
+      - name: Exercise shared packager, native extraction and isolated ad-hoc control
+        if: always() && !cancelled()
+        run: |
+          set -euo pipefail
+          python3 "$DIAG_TOOL" finish 2>&1 | tee "$PROBE/logs/packaging.log"
+
+      - name: Summarize signature results and stage differences
+        if: always() && !cancelled()
+        run: python3 "$DIAG_TOOL" summarize
+
+      - name: Preserve diagnostic evidence only
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos-signature-diagnostics-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/framework-probe/logs/
+          if-no-files-found: error
+          retention-days: 30
