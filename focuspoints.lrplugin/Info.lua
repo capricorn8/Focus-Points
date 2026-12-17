@@ -64,8 +64,8 @@ return {
       major      = 4,
       minor      = 0,
       revision   = 0,
-      build      = 8002,
-      display    = "4 PRE M0.2",
+      build      = 8003,
+      display    = "4 PRE M0.3",
       -- custom additions:
       channel    = "prerelease",
       branch     = "v4_mask",
@@ -75,4 +75,5 @@ return {
   LrPluginInfoProvider = 'FocusPointsInfoProvider.lua',
 
   LrInitPlugin = 'FocusPointsInitialize.lua',
+  LrShutdownPlugin = 'FocusPointsShutdown.lua',
 }

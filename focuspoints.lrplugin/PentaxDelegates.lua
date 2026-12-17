@@ -1,6 +1,6 @@
 --[[
-  Original work © Whizzbang Inc
-  Ongoing maintenance and modifications © 2026 Karsten Gieselmann
+  Original work Â© Whizzbang Inc
+  Ongoing maintenance and modifications Â© 2026 Karsten Gieselmann
 
   Licensed under the Apache License, Version 2.0 (the "License");
   you may not use this file except in compliance with the License.
@@ -201,7 +201,7 @@ function getK3iiiAfPoints(photo, metadata)
   -- Fetch afInfo from metadata and store as table
   local afInfo = ExifUtils.findValue(metadata, metaKeyAfInfoK3III)
   if afInfo then
-    Log.logInfo("Pentax",string.format(
+    Log.logInfo("Pentax", string.format(
       "Tag '%s' found: %s", metaKeyAfInfoK3III, afInfo))
     afInfo = Utils.splitTrim(afInfo, " ")
   else
@@ -211,6 +211,15 @@ function getK3iiiAfPoints(photo, metadata)
 
   -- 4th entry of AFInfo header gives the number of focus points/areas stored in AFInfo table
   local N = afInfo[4]
+
+  -- Ricoh GR shares this decoder and keeps its existing INFO diagnostics.
+  local logPoint, finishPoints
+  if DefaultDelegates.cameraMake == "ricoh" then
+    logPoint = function(message) Log.logInfo("Pentax", message) end
+    finishPoints = function() end
+  else
+    logPoint, finishPoints = PointsUtils.newAfPointLogger("Pentax")
+  end
 
   -- Process the entries in table one by one
   for i=1, N do
@@ -234,6 +243,7 @@ function getK3iiiAfPoints(photo, metadata)
 
     if afAreaWidth * afAreaHeight == 0 then
       -- undefined constellation: either both values are zero, or none of them
+      finishPoints()
       Log.logError("Pentax",string.format(
         "Inconsistent AF information encountered: afAreaWidth=%s, afAreaHeight=%s"), afAreaWidth, afAreaHeight)
       return nil
@@ -255,13 +265,18 @@ function getK3iiiAfPoints(photo, metadata)
       -- user-selected point not in focus
       pointType = DefaultDelegates.POINTTYPE_AF_SELECTED
       FocusInfo.focusPointsSelected = true
+      logPoint(string.format("Selected AF point detected at [x=%s, y=%s, w=%s, h=%s]",
+        math.floor(afAreaXPosition), math.floor(afAreaYPosition), math.floor(afAreaWidth), math.floor(afAreaHeight)))
 
     elseif (afAreaStatus == 7) or (afAreaStatus == 15) or (afAreaStatus == 31) then
       -- area in focus
       pointType = DefaultDelegates.POINTTYPE_AF_FOCUS_BOX
       FocusInfo.focusPointsInFocus = true
+      logPoint(string.format("AF point in focus detected at [x=%s, y=%s, w=%s, h=%s]",
+        math.floor(afAreaXPosition), math.floor(afAreaYPosition), math.floor(afAreaWidth), math.floor(afAreaHeight)))
 
     else
+      finishPoints()
       Log.logError("Pentax",string.format(
        "Unexpected AF information encountered: focus point status code %s"), afAreaStatus)
       return nil
@@ -276,65 +291,74 @@ function getK3iiiAfPoints(photo, metadata)
       height = afAreaHeight * 0.95,
     })
 
-    local afSelectionMode = ExifUtils.findValue(metadata, metaKeyAfSelectionMode)
-    if afSelectionMode and afSelectionMode == metaValueFaceDetection then  -- #TODO ???
+  end
 
-      -- Fetch faceInfo from metadata and store as table
-      local faceInfo = ExifUtils.findValue(metadata, metaKeyFaceInfoK3III)
-      if faceInfo then
-        faceInfo = Utils.splitTrim(faceInfo, " ")
-      else
-        Log.logError("Pentax","Face information expected but not found")
-        return nil
-      end
+  finishPoints()
 
-      -- Decode the FaceInfoK3III area according to https://exiftool.org/TagNames/Pentax.html#FaceInfoK3III
+  local afSelectionMode   = ExifUtils.findValue(metadata, metaKeyAfSelectionMode)
+  if afSelectionMode and (afSelectionMode == metaValueFaceDetection) then
 
-      -- 7th entry of AFInfo header gives the number of focus points/areas stored in AFInfo table
-      local faceFrameWidth  = tonumber(faceInfo[1])
-      local faceFrameHeigth = tonumber(faceInfo[2])
-      local numFacesSet1    = tonumber(faceInfo[7])
-      local numFacesSet2    = tonumber(faceInfo[9])
+    -- Fetch faceInfo from metadata and store as table
+    local faceInfo = ExifUtils.findValue(metadata, metaKeyFaceInfoK3III)
+    if faceInfo then
+      Log.logInfo("Pentax",string.format(
+        "Tag '%s' found: %s", metaKeyFaceInfoK3III, faceInfo))
+      faceInfo = Utils.splitTrim(faceInfo, " ")
+    else
+      Log.logError("Pentax","Face information expected but not found")
+      return nil
+    end
 
-      -- Define how detailed the detected faces shall be visualized
-      local numFaces = numFacesSet1+numFacesSet2
-      local k
-      if numFaces <= 4 then k = 4      -- render all elements (face/eyes) for up to 4 persons
-                       else k = 1 end  -- render only the faces if more than 4 persons
+    -- Decode the FaceInfoK3III area according to https://exiftool.org/TagNames/Pentax.html#FaceInfoK3III
 
-      -- Process entries in table one by one
-      for i=1, numFaces do
-        -- 4 potential detection elements
-        for j=1, k do
-          local faceXPosition = tonumber(faceInfo[10 + (i-1)*20 + (j-1)*4 + 1])
-          local faceYPosition = tonumber(faceInfo[10 + (i-1)*20 + (j-1)*4 + 2])
-          local faceWidth     = tonumber(faceInfo[10 + (i-1)*20 + (j-1)*4 + 3])
-          local faceHeight    = tonumber(faceInfo[10 + (i-1)*20 + (j-1)*4 + 4])
+    -- 7th entry of AFInfo header gives the number of focus points/areas stored in AFInfo table
+    local faceFrameWidth  = tonumber(faceInfo[1])
+    local faceFrameHeigth = tonumber(faceInfo[2])
+    local numFacesSet1    = tonumber(faceInfo[7])
+    local numFacesSet2    = tonumber(faceInfo[9])
 
-          -- scale coordinates and dimensions
-          faceXPosition = faceXPosition * imageSize[1] / faceFrameWidth
-          faceYPosition = faceYPosition * imageSize[2] / faceFrameHeigth
-          faceWidth     = faceWidth     * imageSize[1] / faceFrameWidth
-          faceHeight    = faceHeight    * imageSize[2] / faceFrameHeigth
+    -- Define how detailed the detected faces shall be visualized
+    local numFaces = numFacesSet1+numFacesSet2
+    local k
+    if numFaces <= 4 then k = 4      -- render all elements (face/eyes) for up to 4 persons
+                     else k = 1 end  -- render only the faces if more than 4 persons
 
-          local pointType = DefaultDelegates.POINTTYPE_FACE
+    -- Process entries in table one by one
+    for i=1, numFaces do
+      -- 4 potential detection elements
+      for j=1, k do
+        local faceXPosition = tonumber(faceInfo[10 + (i-1)*20 + (j-1)*4 + 1])
+        local faceYPosition = tonumber(faceInfo[10 + (i-1)*20 + (j-1)*4 + 2])
+        local faceWidth     = tonumber(faceInfo[10 + (i-1)*20 + (j-1)*4 + 3])
+        local faceHeight    = tonumber(faceInfo[10 + (i-1)*20 + (j-1)*4 + 4])
 
-          --[[ for analysis purposes use a different color for set 2
-          if i > numFacesSet1 then
-            pointType = DefaultDelegates.POINTTYPE_TEST
-          end
-          -- ]]
+        -- scale coordinates and dimensions
+        faceXPosition = faceXPosition * imageSize[1] / faceFrameWidth
+        faceYPosition = faceYPosition * imageSize[2] / faceFrameHeigth
+        faceWidth     = faceWidth     * imageSize[1] / faceFrameWidth
+        faceHeight    = faceHeight    * imageSize[2] / faceFrameHeigth
 
-          if faceWidth * faceHeight ~= 0 then
-            table.insert(result.points, {
-              pointType = pointType,
-              x      = faceXPosition + faceWidth/2,
-              y      = faceYPosition + faceHeight/2,
-              width  = faceWidth,
-              height = faceHeight,
-            })
-            FocusInfo.subjectOrFaceDetected = true
-          end
+        local pointType = DefaultDelegates.POINTTYPE_FACE
+
+        Log.logInfo("Pentax", string.format("Face detected at [x=%s, y=%s, w=%s, h=%s]",
+          math.floor(faceXPosition), math.floor(faceYPosition), math.floor(faceWidth), math.floor(faceHeight)))
+
+        --[[ for analysis purposes use a different color for set 2
+        if i > numFacesSet1 then
+          pointType = DefaultDelegates.POINTTYPE_TEST
+        end
+        -- ]]
+
+        if faceWidth * faceHeight ~= 0 then
+          table.insert(result.points, {
+            pointType = pointType,
+            x      = faceXPosition + faceWidth/2,
+            y      = faceYPosition + faceHeight/2,
+            width  = faceWidth,
+            height = faceHeight,
+          })
+
+          FocusInfo.subjectOrFaceDetected = true
         end
       end
     end
@@ -369,8 +393,15 @@ end
   local afPointsSelected, afPointSelected
 
   afPointsSelected = ExifUtils.findValue(metadata, metaKeyAfPointsSelected)
-  if not afPointsSelected then
+  if afPointsSelected then
+    Log.logInfo("Pentax",string.format(
+      "Tag '%s' found: %s", metaKeyAfPointsSelected, afPointsSelected))
+  else
     afPointSelected = ExifUtils.findValue(metadata, metaKeyAfPointSelected)
+    if afPointSelected then
+      Log.logInfo("Pentax",string.format(
+        "Tag '%s' found: %s", metaKeyAfPointSelected, afPointSelected))
+    end
   end
 
   -- AFPointsSelected - list of user selected focus points for models launched between 2013..2018:
@@ -395,11 +426,13 @@ end
 
   -- AFPointsInFocus: list of focus points used by the camera to focus the image
   local afPointsInFocus = ExifUtils.findValue(metadata,metaKeyAfPointsInFocus)
-  if afPointsInFocus == nil then
-    afPointsInFocus = {}
-  else
+  if afPointsInFocus then
+    Log.logInfo("Pentax",string.format(
+      "Tag '%s' found: %s", metaKeyAfPointsInFocus, afPointsInFocus))
     afPointsInFocus = Utils.splitTrim(afPointsInFocus, ",") -- comma separated!
     afPointsInFocus = fixCenter(afPointsInFocus)
+  else
+    afPointsInFocus = {}
   end
 
   local result = {
@@ -411,7 +444,7 @@ end
   local focusPointsMap, focusPointDimens, fullSizeDimens = PointsUtils.readIntoTable(
           DefaultDelegates.cameraMake,DefaultDelegates.cameraModel .. ".txt")
   if (focusPointsMap == nil) then
-    Log.logError("Pentax",string.format(
+    Log.logError("Pentax", string.format(
      "Mapping file %s not found or incorrect"), DefaultDelegates.cameraModel .. ".txt")
     FocusInfo.severeErrorEncountered = true
     return nil
@@ -428,6 +461,7 @@ end
     yScale = 1
   end
 
+  local logPoint, finishPoints = PointsUtils.newAfPointLogger("Pentax")
   -- Loop over all sensor focus points and mark them for rendering insert them according to their status
   for key, _ in pairs(focusPointsMap) do
     local pointsMap = focusPointsMap[key]
@@ -447,15 +481,16 @@ end
     local isInFocus  = Utils.arrayKeyOf(afPointsInFocus, key)  ~= nil
     local isSelected = Utils.arrayKeyOf(afPointsSelected, key) ~= nil or
                        Utils.arrayKeyOf(afPointSelected, key)  ~= nil
-    if isInFocus and isSelected then
+    if isInFocus then
       pointType = DefaultDelegates.POINTTYPE_AF_FOCUS_BOX
       FocusInfo.focusPointsInFocus = true
-    elseif isInFocus then
-      pointType = DefaultDelegates.POINTTYPE_AF_FOCUS_BOX
-      FocusInfo.focusPointsInFocus = true
+      logPoint(string.format("AF point in focus detected at [x=%s, y=%s, w=%s, h=%s]",
+        math.floor(x), math.floor(y), math.floor(width), math.floor(height)))
     elseif isSelected then
       pointType = DefaultDelegates.POINTTYPE_AF_SELECTED
       FocusInfo.focusPointsSelected = true
+      logPoint(string.format("Selected AF point detected at [x=%s, y=%s, w=%s, h=%s]",
+        math.floor(x), math.floor(y), math.floor(width), math.floor(height)))
     end
 
     -- Insert the focus point in the table used for rendering
@@ -468,6 +503,7 @@ end
     })
 
   end
+  finishPoints()
   return result
 end
 
@@ -492,14 +528,24 @@ function getAfPointsContrast(photo, metadata)
 
   -- ContrastDetectAFArea gives the relevant area of contrast AF, related to FaceDetectFrameSize
   local contrastDetectArea = ExifUtils.findValue(metadata, metaKeyContrastDetectAfArea)
-  if contrastDetectArea then contrastDetectArea = Utils.splitTrim(contrastDetectArea, " ") end
+  if contrastDetectArea then
+    Log.logInfo("Pentax", string.format(
+      "Tag '%s' found: %s", metaKeyContrastDetectAfArea, contrastDetectArea))
+    contrastDetectArea = Utils.splitTrim(contrastDetectArea, " ")
+  end
 
   local faceDetectSize = ExifUtils.findValue(metadata, metaKeyFaceDetectFrameSize)
-  if faceDetectSize then faceDetectSize = Utils.splitTrim(faceDetectSize, " ") end
+  if faceDetectSize then
+    Log.logInfo("Pentax", string.format(
+      "Tag '%s' found: %s", metaKeyFaceDetectFrameSize, faceDetectSize))
+    faceDetectSize = Utils.splitTrim(faceDetectSize, " ")
+  end
 
   -- Have any faces been detected?
   local facesDetected = ExifUtils.findValue(metadata, metaKeyFacesDetected)
   if facesDetected then
+    Log.logInfo("Pentax", string.format(
+      "Tag '%s' found: %s", metaKeyFacesDetected, facesDetected))
     facesDetected = tonumber(facesDetected)
   else
     facesDetected = 0
@@ -522,6 +568,9 @@ function getAfPointsContrast(photo, metadata)
         local afAreaYPosition = faces[f][1][2] * imageSize[2] / faceDetectSize[2]
         local afAreaWidth     = faces[f][2][1] * imageSize[1] / faceDetectSize[1]
         local afAreaHeight    = faces[f][2][2] * imageSize[2] / faceDetectSize[2]
+
+        Log.logInfo("Pentax", string.format("AF point in focus detected at [x=%s, y=%s, w=%s, h=%s]",
+          math.floor(afAreaXPosition), math.floor(afAreaYPosition), math.floor(afAreaWidth), math.floor(afAreaHeight)))
 
         -- face detection frame
         if afAreaWidth > 0 and afAreaHeight > 0 then
@@ -595,6 +644,9 @@ function getAfPointsContrast(photo, metadata)
         _10x10  = {offsetX = 90, offsetY = 59, cellWidth = 54, cellHeight = 36},
       }
 
+      -- In-focus cells are a subset of the selected grid. The surrounding
+      -- contrast area follows the same level but is not another AF point.
+      local logPoint = #cafPointsSelectedTable <= PointsUtils.AF_POINT_INFO_LIMIT and Log.logInfo or Log.logDebug
       for _, value in pairs(cafPointsSelectedTable) do
         -- determine the position of the CAF point within the grid
         local cafRow = math.ceil(value / cafGridCols)
@@ -612,9 +664,13 @@ function getAfPointsContrast(photo, metadata)
         if cafPointsInFocusTable and Utils.arrayKeyOf(cafPointsInFocusTable, value) then
           afPointType = DefaultDelegates.POINTTYPE_AF_FOCUS_BOX
           FocusInfo.focusPointsInFocus = true
+          logPoint("Pentax", string.format("AF point in focus detected at [x=%s, y=%s, w=%s, h=%s]",
+            math.floor(afAreaXPosition), math.floor(afAreaYPosition), math.floor(afAreaWidth), math.floor(afAreaHeight)))
         else
           afPointType = DefaultDelegates.POINTTYPE_AF_SELECTED
           FocusInfo.focusPointsSelected = true
+          logPoint("Pentax", string.format("Selected AF point detected at [x=%s, y=%s, w=%s, h=%s]",
+            math.floor(afAreaXPosition), math.floor(afAreaYPosition), math.floor(afAreaWidth), math.floor(afAreaHeight)))
         end
 
         if (afAreaWidth ~= 0) and (afAreaHeight ~= 0) then
@@ -639,6 +695,10 @@ function getAfPointsContrast(photo, metadata)
 
       if (afAreaWidth ~= 0) and (afAreaHeight ~= 0) then
         if afAreaWidth > 0 and afAreaHeight > 0 then
+
+          logPoint("Pentax", string.format("Selected AF point detected at [x=%s, y=%s, w=%s, h=%s]",
+            math.floor(afAreaXPosition), math.floor(afAreaYPosition), math.floor(afAreaWidth), math.floor(afAreaHeight)))
+
           table.insert(result.points, {
             pointType = DefaultDelegates.POINTTYPE_AF_SELECTED,
             x = afAreaXPosition,
@@ -661,6 +721,10 @@ function getAfPointsContrast(photo, metadata)
       -- draw frame corresponding to CAF area as point in focus
       if (afAreaWidth ~= 0) and (afAreaHeight ~= 0) then
         if afAreaWidth > 0 and afAreaHeight > 0 then
+
+          Log.logInfo("Pentax", string.format("AF point in focus detected at [x=%s, y=%s, w=%s, h=%s]",
+            math.floor(afAreaXPosition), math.floor(afAreaYPosition), math.floor(afAreaWidth), math.floor(afAreaHeight)))
+
           table.insert(result.points, {
             pointType = DefaultDelegates.POINTTYPE_AF_FOCUS_BOX,
             x = afAreaXPosition,

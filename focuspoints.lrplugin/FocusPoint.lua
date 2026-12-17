@@ -70,11 +70,12 @@ local function showFocusPoint()
 
   LrFunctionContext.callWithContext("showFocusPointDialog", function(context)
 
+
     local catalog = LrApplication.activeCatalog()
     local current
     local errorMsg
     local photoView, infoView
-    local rendererTable
+    local rendererTable, markerSource, photoW, photoH
     local metadata
     local switchedToLibrary
     local userResponse
@@ -337,7 +338,9 @@ local function showFocusPoint()
 ------------------------------------------------------------------------------]]
 
     -- Initialize logging, log system level information
+    context:addCleanupHandler(Log.close)
     Log.initialize()
+    PlatformUtils.logCachedAvailability()
 
     -- Resolve feature compatibility before the dialog controls are built.
     -- PlatformUtils performs native macOS queries only from this async task.
@@ -358,8 +361,15 @@ local function showFocusPoint()
     imageMagickAvailable = imageMagickAvailable == true
     local imageMagickTooltip = imageMagickAvailable and "" or
       (imageMagickUnavailableReason or "ImageMagick is unavailable.")
+    local requestedMode = prefs.displayMode
     local displayModeAvailable, displayModeReason =
       FocusPointPrefs.NormalizeDisplayMode(prefs)
+    if MAC_ENV then
+      Log.logDebug("Display", string.format("Requested=%s normalized=%s reason=%s",
+        tostring(FocusPointPrefs.displayModeName[requestedMode] or requestedMode),
+        tostring(FocusPointPrefs.displayModeName[prefs.displayMode]),
+        tostring(displayModeReason or "none")))
+    end
     if not displayModeAvailable then
       Log.logWarn("Display", displayModeReason or
         imageMagickUnavailableReason or "Using Direct View because ImageMagick is unavailable.")
@@ -428,6 +438,14 @@ local function showFocusPoint()
 
     -- Switch between display modes
     local lastDisplayMode = prefs.displayMode
+    local activeModeSelector
+
+    local function traceMode(message)
+      if MAC_ENV and (prefs.loggingLevel == "DEBUG" or prefs.loggingLevel == "FULL") then
+        Log.logDebug("Display", message)
+        Log.flush()
+      end
+    end
 
     local function displayModeAction(view)
       if prefs.displayMode ~= FocusPointPrefs.displayModeDirect
@@ -439,13 +457,47 @@ local function showFocusPoint()
         return
       end
       if prefs.displayMode == lastDisplayMode then
+        traceMode("Ignoring unchanged display mode " .. tostring(lastDisplayMode))
         return
       end
       lastDisplayMode = prefs.displayMode
+      traceMode("Requesting refresh for mode=" .. tostring(lastDisplayMode))
       closeDialog(view, "refresh")
     end
 
+    -- On macOS observe the committed selection, independent of the order of
+    -- native button actions and binding writes. Keyboard shortcuts write prefs
+    -- directly, so they cannot trigger a second refresh via this observer.
+    if MAC_ENV then
+      props:addObserver("displayMode", function(_, _, mode)
+        local selector = activeModeSelector
+        if not selector then return end
+        traceMode("Radio observer value=" .. tostring(mode))
+        if mode ~= FocusPointPrefs.displayModeDirect and
+            mode ~= FocusPointPrefs.displayModePreview and
+            mode ~= FocusPointPrefs.displayModeExport then
+          traceMode("Ignoring invalid radio value")
+          return
+        end
+        prefs.displayMode = mode
+        displayModeAction(selector)
+      end)
+    end
+
+    -- Bind both launch controls to the photo displayed in this viewer iteration.
+    local function focusMaskAction()
+      local photo, source = targetPhoto, markerSource
+      local width, height = photoW, photoH
+      return function()
+        local markerInputs = rendererTable.captureMarkerInputs(photo, source)
+        LrTasks.startAsyncTask(function()
+          FocusMask.showDialog(photo, markerInputs, width, height)
+        end)
+      end
+    end
+
     local function kbdShortcutInputField()
+      local openFocusMask = focusMaskAction()
       local f = LrView.osFactory()
       local previewText  = ""
       local prevTextLen  = 0
@@ -565,7 +617,7 @@ local function showFocusPoint()
 
           --------------------------------------------------------------------------------------
           -- Parse character and perform designated operation if it is a shortcut
-          -- Basic operations: Next, Previous, User Manual, Help on Focus Results, Check Log, Close
+          -- Basic operations: Next, Previous, Focus Mask, Help on Focus Results, Check Log, Close
           --------------------------------------------------------------------------------------
           -- Next image
           if string.find(FocusPointPrefs.kbdShortcutsNext, char, 1, true) then
@@ -587,6 +639,10 @@ local function showFocusPoint()
               straightenAndRefresh(view)
               return true
             end
+          -- Focus mask
+          elseif string.find(FocusPointPrefs.kbdShortcutsFocusMask, char, 1, true) then
+            openFocusMask()
+            return true
           -- Resize plugin window
           elseif string.find(FocusPointPrefs.kbdShortcutsSizeUp, char, 1, true) then
             if prefs.pluginWindowSize < FocusPointPrefs.pluginWindowSizeMax then
@@ -631,6 +687,7 @@ local function showFocusPoint()
           -- Check log
           elseif string.find(FocusPointPrefs.kbdShortcutsCheckLog, char, 1, true) then
             if prefs.loggingLevel ~= "NONE" then
+              Log.flush()
               Utils.openFileInApp(Log.getLogFileName())
             end
             return true  -- done
@@ -713,9 +770,30 @@ local function showFocusPoint()
     local function displayModeSelector()
       local f = LrView.osFactory()
       local bind = LrView.bind
+      local model, action = prefs, displayModeAction
+      if MAC_ENV then
+        model, action = props, nil
+        model.displayMode = prefs.displayMode
+        traceMode("Building selector mode=" .. tostring(model.displayMode) ..
+          " Preview/Export enabled=" .. tostring(imageMagickAvailable))
+      end
 
-      return f:row {
-        -- display the input field and text label as explanation
+      local function modeBinding(checked)
+        if not MAC_ENV then return bind("displayMode") end
+        return bind {
+          key = "displayMode",
+          transform = function(value, fromModel)
+            if not fromModel then
+              traceMode("Radio binding input=" .. tostring(value) .. " button=" .. checked)
+            elseif value == checked then
+              traceMode("Radio binding from model=" .. checked)
+            end
+            return value
+          end,
+        }
+      end
+
+      local controls = {
         spacing = 0,
         f:static_text {
           title = "Display mode:",
@@ -732,10 +810,10 @@ local function showFocusPoint()
                     "Displays the photo directly through Lightroom's Develop rendering engine.\n" ..
                     "Reflects Lightroom edits in real time.",
           font  = "<system/small>",
-          bind_to_object = prefs,
-          value = bind("displayMode"),
+          bind_to_object = model,
+          value = modeBinding(FocusPointPrefs.displayModeDirect),
           checked_value = FocusPointPrefs.displayModeDirect,
-          action = displayModeAction,
+          action = action,
         },
 
         f:spacer { width = 8 },
@@ -746,12 +824,12 @@ local function showFocusPoint()
                     "Uses an existing preview from Lightroom's preview cache.\n" ..
                     "Fast, but depends on preview availability and refresh timing.",
           font  = "<system/small>",
-          bind_to_object = prefs,
-          value = bind("displayMode"),
+          bind_to_object = model,
+          value = modeBinding(FocusPointPrefs.displayModePreview),
           checked_value = FocusPointPrefs.displayModePreview,
           enabled = imageMagickAvailable,
           tooltip = imageMagickTooltip,
-          action = displayModeAction
+          action = action
         },
 
         f:spacer { width = 8 },
@@ -762,14 +840,20 @@ local function showFocusPoint()
                     "Uses Lightroom's Export feature to create a JPEG image.\n" ..
                     "Slower, but provides reliable and consistent results.",
           font  = "<system/small>",
-          bind_to_object = prefs,
-          value = bind("displayMode"),
+          bind_to_object = model,
+          value = modeBinding(FocusPointPrefs.displayModeExport),
           checked_value = FocusPointPrefs.displayModeExport,
           enabled = imageMagickAvailable,
           tooltip = imageMagickTooltip,
-          action = displayModeAction
+          action = action
         },
       }
+      if not MAC_ENV then return f:row(controls) end
+      -- LrView:radio_button recommends a horizontal view for groups of
+      -- more than two on macOS, where native linking can bypass bindings.
+      controls.place = "horizontal"
+      activeModeSelector = f:view(controls)
+      return activeModeSelector
     end
 
     local function navigationControls()
@@ -1181,7 +1265,6 @@ local function showFocusPoint()
     end
 
     local function focusMaskControl()
---    if floatingDialog then return LrView.kIgnoredView end
       local f = LrView.osFactory()
       local available, reason = PlatformUtils.getFocusMaskAvailability()
       available = (available == true)
@@ -1190,25 +1273,7 @@ local function showFocusPoint()
         title = "Focus Mask",
         enabled = available,
         tooltip = available and "Open the Focus Mask dialog for this photo" or reason,
-        action = function()
-          local photo = targetPhoto
-          LrTasks.startAsyncTask(function()
-            local initializeOk, initializeError =
-              LrTasks.pcall(PlatformUtils.initialize)
-            local canOpen, unavailableReason = PlatformUtils.getFocusMaskAvailability()
-            if not initializeOk then
-              canOpen = false
-              unavailableReason = "Unable to determine platform compatibility. " ..
-                tostring(initializeError)
-            end
-            if canOpen ~= true then
-              LrDialogs.message("Focus Mask", unavailableReason or
-                "Unable to determine platform compatibility.")
-              return
-            end
-            FocusMask.showDialog(photo)
-          end)
-        end,
+        action = focusMaskAction(),
       }
     end
 
@@ -1456,6 +1521,7 @@ local function showFocusPoint()
           -- Poll every 0.5 seconds
           LrTasks.sleep(0.5)
         end
+        Log.flush()
       end)
 
 
@@ -1570,7 +1636,7 @@ local function showFocusPoint()
 
       repeat
         if targetPhoto:checkPhotoAvailability() then
-          local photoW, photoH = FocusPointDialog.calculatePhotoViewDimens(targetPhoto)
+          photoW, photoH = FocusPointDialog.calculatePhotoViewDimens(targetPhoto)
 
           rendererTable = PointsRendererFactory.createRenderer(targetPhoto)
           if rendererTable then
@@ -1583,7 +1649,7 @@ local function showFocusPoint()
 
             if metadata then
 
-              photoView = rendererTable.createPhotoView(targetPhoto, photoW, photoH, metadata)
+              photoView, markerSource = rendererTable.createPhotoView(targetPhoto, photoW, photoH, metadata)
               if activePhotoChanged() then
                 rendererTable.cleanup()
                 userResponse = "refresh"
@@ -1617,6 +1683,9 @@ local function showFocusPoint()
 
       -- a fatal error has occured for the current image: ask user whether to "Exit" the plugin
       -- or "Continue" with the next image in multi-image mode (which means repeat in single-image mode)
+      if errorMsg or skipMainWindow then
+        Log.flush()
+      end
       if errorMsg then
         local action = LrDialogs.confirm(errorMsg, Utils.getPhotoFileName(), "Continue", "Stop")
         if action == "cancel" then
@@ -1646,12 +1715,17 @@ local function showFocusPoint()
           FocusPointPrefs.displayModeName[prefs.displayMode],
           FocusPointPrefs.displayModeName[rendererTable.imageSource]))
 
+        Log.flush()
         clicked = false
 
         if floatingDialog then
           userResponse = runFloatingDialog()
         else
           userResponse = runModalDialog()
+        end
+        activeModeSelector = nil
+        if userResponse == "refresh" then
+          traceMode("Viewer returned refresh, mode=" .. tostring(prefs.displayMode))
         end
 
         if userResponse == "next" then
@@ -1683,6 +1757,7 @@ local function showFocusPoint()
       -- Clean log for next photo if in AUTO mode
       if not exitPlugin and prefs.loggingLevel == "AUTO" then
         Log.initialize()
+        PlatformUtils.logCachedAvailability()
         logAppInfo()
       end
     until exitPlugin

@@ -1,6 +1,6 @@
 --[[
-  Original work © Whizzbang Inc
-  Ongoing maintenance and modifications © 2026 Karsten Gieselmann
+  Original work Â© Whizzbang Inc
+  Ongoing maintenance and modifications Â© 2026 Karsten Gieselmann
 
   Licensed under the Apache License, Version 2.0 (the "License");
   you may not use this file except in compliance with the License.
@@ -52,10 +52,12 @@ local createParts, splitForColumns
 ------------------------------------------------------------------------------]]
 local function showMetadata()
 
-  LrFunctionContext.callWithContext("showDialog", function()
+  LrFunctionContext.callWithContext("showDialog", function(context)
+    context:addCleanupHandler(Log.close)
 
     local catalog = LrApplication.activeCatalog()
     local targetPhoto = catalog:getTargetPhoto()
+
 
     -- To avoid nil pointer errors in case of "dirty" installation (copy over old files)
     FocusPointPrefs.InitializePrefs(LrPrefs.prefsForPlugin(nil))
@@ -76,7 +78,8 @@ local function showMetadata()
 
     LrTasks.startAsyncTask(function()
 
-      LrFunctionContext.callWithContext("function", function()
+      LrFunctionContext.callWithContext("function", function(context)
+        context:addCleanupHandler(Log.close)
         local column1, column2, column3, column1Length, column2Length, column3Length, numLines
 
 --      if debug then Debug.pauseIfAsked() end
@@ -104,6 +107,7 @@ local function showMetadata()
           end
         else
           ExifUtils.cleanup(metadataFileName)
+          Log.flush()
           LrDialogs.message(
             "Error reading metadata from image file", targetPhoto:getRawMetadata("path"), "critical")
         end

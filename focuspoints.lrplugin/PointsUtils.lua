@@ -19,6 +19,7 @@
   PointsUtils.lua
 
   Purpose of this module:
+  Select the logging level for individual AF-point detections.
   Functions to read the focus points layout .txt files (for Nikon and Pentax)
   and parse the information so symbolic focus point names (A1, B2, C3 etc)
   can be mapped to pixel coordinates.
@@ -34,6 +35,44 @@ local LrStringUtils = import  'LrStringUtils'
 local FocusInfo     = require 'FocusInfo'
 local Log           = require 'Log'
 local Utils         = require 'Utils'
+
+PointsUtils.AF_POINT_INFO_LIMIT = 16
+
+-- Where the number of active points is only known during classification,
+-- defer the first messages so crossing the limit moves the entire set to DEBUG.
+-- No second pass over the sensor layout is needed.
+function PointsUtils.newAfPointLogger(group)
+  local pending = {}
+  local count = 0
+  local seen
+
+  local function emit(log)
+    for _, message in ipairs(pending) do log(group, message) end
+    pending = nil
+  end
+
+  local function record(message, name)
+    if pending then
+      -- Nikon can report the same normalized name as primary and active.
+      if name then seen = seen or {} end
+      if not name or not seen[name] then
+        count = count + 1
+        if name then seen[name] = true end
+      end
+      if count <= PointsUtils.AF_POINT_INFO_LIMIT then
+        pending[#pending + 1] = message
+        return
+      end
+      emit(Log.logDebug)
+    end
+    Log.logDebug(group, message)
+  end
+
+  local function finish()
+    if pending then emit(Log.logInfo) end
+  end
+  return record, finish
+end
 
 --[[----------------------------------------------------------------------------
   private string

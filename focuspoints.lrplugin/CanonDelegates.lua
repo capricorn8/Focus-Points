@@ -41,6 +41,7 @@ local DefaultPointRenderer = require 'DefaultPointRenderer'
 local ExifUtils            = require 'ExifUtils'
 local FocusInfo            = require 'FocusInfo'
 local Log                  = require 'Log'
+local PointsUtils          = require 'PointsUtils'
 local Utils                = require 'Utils'
 
 -- Tag indicating that makernotes / AF section exists
@@ -218,6 +219,7 @@ function CanonDelegates.getAfPoints(photo, metadata)
   end
 
   -- Loop over all given focus point positions
+  local logPoint, finishPoints = PointsUtils.newAfPointLogger("Canon")
   for key, _ in ipairs(afAreaXPositions) do
 
     -- Calculate the AF point coordinates and dimensions.
@@ -244,15 +246,14 @@ function CanonDelegates.getAfPoints(photo, metadata)
     if isInFocus then
       pointType = DefaultDelegates.POINTTYPE_AF_FOCUS_BOX
       FocusInfo.focusPointsInFocus = true
-      Log.logInfo("Canon", string.format("AF point in focus detected at [x=%s, y=%s, w=%s, h=%s]",
+      logPoint(string.format("AF point in focus detected at [x=%s, y=%s, w=%s, h=%s]",
         math.floor(x), math.floor(y), math.floor(width), math.floor(height)))
     elseif isSelected then
       pointType = DefaultDelegates.POINTTYPE_AF_SELECTED
       FocusInfo.focusPointsSelected = true
-      Log.logInfo("Canon", string.format("Selected AF point detected at [x=%s, y=%s, w=%s, h=%s]",
+      logPoint(string.format("Selected AF point detected at [x=%s, y=%s, w=%s, h=%s]",
         math.floor(x), math.floor(y), math.floor(width), math.floor(height)))
     end
-
 
     -- Add the AF point to the rendering table
     if width > 0 and height > 0 then
@@ -266,12 +267,14 @@ function CanonDelegates.getAfPoints(photo, metadata)
     end
   end
 
+  finishPoints()
+
   -- Check whether AF Tracking Area is available
   local afTrackingArea = ExifUtils.findValue(metadata, metaKeyAfTrackingArea )
   if afTrackingArea then
     Log.logInfo("Canon",
       string.format("AF Tracking Area found: '%s'", afTrackingArea))
-    --
+
     local x, y, w, h = afTrackingArea:match("(%S+)%s+(%S+)%s+(%S+)%s+(%S+)")
     x, y, w, h = tonumber(x), tonumber(y), tonumber(w), tonumber(h)
 

@@ -39,6 +39,22 @@ local platformInfo
 local focusMaskAvailability
 local imageMagickAvailability
 
+-- Save only the one-time probes and decisions. A viewer log can be reset
+-- after the preferences panel has already populated the module caches.
+local probeDetails = {}
+local function recordProbe(message)
+  if MAC_ENV then
+    probeDetails[#probeDetails + 1] = message
+    Log.logDebug('Platform', message)
+  end
+end
+
+local function componentExists(path)
+  local exists = LrFileUtils.exists(path)
+  recordProbe("Component path=" .. path .. " exists=" .. tostring(exists))
+  return exists
+end
+
 local function trim(value)
   return (string.gsub(value or '', '^%s*(.-)%s*$', '%1'))
 end
@@ -54,6 +70,8 @@ local function queryMacCommand(command)
   local commandLine = command .. ' > ' .. shellQuote(outputPath) .. ' 2>&1'
   local executeOk, resultCode = LrTasks.pcall(LrTasks.execute, commandLine)
   local output = LrFileUtils.readFile(outputPath)
+  recordProbe(string.format("Query %s executeOk=%s result=%s raw=%q",
+    command, tostring(executeOk), tostring(resultCode), tostring(output)))
   local cleanupOk, cleanupResult = true, true
   if LrFileUtils.exists(outputPath) then
     cleanupOk, cleanupResult = pcall(LrFileUtils.delete, outputPath)
@@ -156,9 +174,34 @@ local function logPlatformInfo(info)
   end
 end
 
+-- Called immediately after the viewer resets its log. Do not execute shell
+-- commands or recheck files here, since these are the original probe results.
+function PlatformUtils.logCachedAvailability()
+  if not MAC_ENV or not initialized then return end
+  Log.logDebug('Platform', 'Restoring cached platform diagnostics after log reset')
+  for _, message in ipairs(probeDetails) do
+    Log.logDebug('Platform', 'Cached: ' .. message)
+  end
+  logPlatformInfo(platformInfo)
+  local function report(name, cache, source)
+    if not cache then return end
+    local decision = cache[1] and ('available (' .. source .. ')')
+      or ('unavailable (' .. tostring(cache[2]) .. ')')
+    Log.logInfo('Platform', name .. ' availability: ' .. decision .. ' [cached]')
+  end
+  report('ImageMagick', imageMagickAvailability, 'bundled executable')
+  local processor = focusMaskAvailability and focusMaskAvailability[3]
+  report('Focus Mask', focusMaskAvailability,
+    processor and processor.kind == 'python' and 'Python fallback' or 'bundled processor')
+end
+
 -- macOS detection must be called from an LrTasks asynchronous task. Windows is
 -- resolved synchronously and never invokes the macOS system commands.
 function PlatformUtils.initialize()
+  if MAC_ENV then
+    Log.logDebug('Platform', 'initialize: ' .. (initialized and 'cache hit'
+      or initializing and 'waiting for detection' or 'cache miss'))
+  end
   if initialized then return platformInfo end
   -- Windows needs no external platform query. Resolve it synchronously so
   -- settings/UI callers never depend on an initialization task having run.
@@ -216,6 +259,10 @@ end
 -- The command description is consumed by FocusMask.lua so its launch choice
 -- cannot disagree with the UI availability check.
 function PlatformUtils.getFocusMaskAvailability()
+  if MAC_ENV then
+    Log.logDebug('Platform', 'Focus Mask: ' .. (not initialized and 'platform pending'
+      or focusMaskAvailability and 'cache hit' or 'cache miss'))
+  end
   if WIN_ENV and not initialized then
     PlatformUtils.initialize()
   end
@@ -245,7 +292,7 @@ function PlatformUtils.getFocusMaskAvailability()
     bundledProcessor = LrPathUtils.child(bundledProcessor, 'FocusMaskProcessor')
   end
 
-  if LrFileUtils.exists(bundledProcessor) then
+  if componentExists(bundledProcessor) then
     focusMaskAvailability = { true, nil,
       { kind = 'bundled', path = bundledProcessor } }
     Log.logInfo('Platform', 'Focus Mask availability: available (bundled processor).')
@@ -256,7 +303,7 @@ function PlatformUtils.getFocusMaskAvailability()
   -- is absent. On macOS keep that path available for .lrdevplugin development,
   -- but do not make a release install depend on a system Python installation.
   local allowPythonFallback = WIN_ENV or GlobalDefs.DEBUG
-  if allowPythonFallback and LrFileUtils.exists(scriptPath) then
+  if allowPythonFallback and componentExists(scriptPath) then
     focusMaskAvailability = { true, nil, { kind = 'python', path = scriptPath } }
     Log.logInfo('Platform', 'Focus Mask availability: available (Python fallback).')
     return focusMaskAvailability[1], focusMaskAvailability[2], focusMaskAvailability[3]
@@ -272,6 +319,10 @@ end
 -- own component result/cache so missing ImageMagick never affects Focus Mask.
 -- Returns availability, explanation, and the bundled executable path.
 function PlatformUtils.getImageMagickAvailability()
+  if MAC_ENV then
+    Log.logDebug('Platform', 'ImageMagick: ' .. (not initialized and 'platform pending'
+      or imageMagickAvailability and 'cache hit' or 'cache miss'))
+  end
   if WIN_ENV and not initialized then
     PlatformUtils.initialize()
   end
@@ -307,7 +358,7 @@ function PlatformUtils.getImageMagickAvailability()
     return imageMagickAvailability[1], imageMagickAvailability[2]
   end
 
-  if LrFileUtils.exists(executable) then
+  if componentExists(executable) then
     imageMagickAvailability = { true, nil, executable }
     Log.logInfo('Platform', 'ImageMagick availability: available (bundled executable).')
     return imageMagickAvailability[1], imageMagickAvailability[2],

@@ -53,7 +53,7 @@ local prefs = LrPrefs.prefsForPlugin( nil )
 local getShotOrientation, getUserRotationAndMirroring, prepareRendering, createPointView, createOverlayViews
 
 --[[----------------------------------------------------------------------------
-  public table
+  Returns the viewer and the decoded source for a possible Focus Mask launch.
   createPhotoView(table photo, int photoDisplayWidth, int photoDisplayHeight, table metadata)
 
   1. Populate focus points table using prepareRendering().
@@ -69,13 +69,21 @@ function DefaultPointRenderer.createPhotoView(photo, photoDisplayWidth, photoDis
   local photoView, overlayViews
 
   -- Retrieve autofocus points and prepare data for rendering
-  local fpTable = prepareRendering(photo, photoDisplayWidth, photoDisplayHeight, metadata)
+  local fpTable, markerSource = prepareRendering(photo, photoDisplayWidth, photoDisplayHeight, metadata)
 
   Log.logDebug("DefaultPointRenderer", "Create photo view: " .. photoDisplayWidth .. " x " .. photoDisplayHeight)
 
-  local imageMagickAvailable = PlatformUtils.getImageMagickAvailability()
-  local useDiskImage = prefs.displayMode ~= FocusPointPrefs.displayModeDirect
+  local requested = prefs.displayMode
+  local imageMagickAvailable, unavailableReason = PlatformUtils.getImageMagickAvailability()
+  local useDiskImage = requested ~= FocusPointPrefs.displayModeDirect
     and imageMagickAvailable == true
+  if MAC_ENV then
+    local names = FocusPointPrefs.displayModeName
+    local fallback = not useDiskImage and requested ~= FocusPointPrefs.displayModeDirect
+    Log.logDebug("DefaultPointRenderer", string.format("Requested=%s effective=%s fallback=%s",
+      tostring(names[requested] or requested), useDiskImage and names[requested] or "Direct",
+      fallback and (unavailableReason or "ImageMagick availability pending") or "none"))
+  end
 
   -- Preview and Export modes use Lightroom's disk-image acquisition followed
   -- by the bundled ImageMagick renderer on both Windows and supported macOS.
@@ -86,10 +94,19 @@ function DefaultPointRenderer.createPhotoView(photo, photoDisplayWidth, photoDis
     local fileName, errorText
     fileName, DefaultPointRenderer.imageSource, errorText =
       MogrifyUtils.createDiskImage(photo, photoDisplayWidth, photoDisplayHeight)
+    if MAC_ENV then
+      Log.logDebug("DefaultPointRenderer", "Image source=" ..
+        tostring(FocusPointPrefs.displayModeName[DefaultPointRenderer.imageSource]) ..
+        (fileName and "" or ("; showing acquisition error: " .. tostring(errorText))))
+    end
 
     -- Was a temporary image created successfully?
     if fileName then
       MogrifyUtils.drawFocusPoints(photo,fpTable)
+      if MAC_ENV then
+        Log.logDebug("DefaultPointRenderer", string.format("SDK picture value=%s viewport=%sx%s",
+          fileName, tostring(photoDisplayWidth), tostring(photoDisplayHeight)))
+      end
       photoView = f:view {
         f:picture {
           width = photoDisplayWidth,
@@ -97,6 +114,7 @@ function DefaultPointRenderer.createPhotoView(photo, photoDisplayWidth, photoDis
           value = fileName,
         },
       }
+      if MAC_ENV then Log.logDebug("DefaultPointRenderer", "SDK picture view constructed") end
     else
       -- No image is available. Display an explanatory message instead.
       photoView = f:view {
@@ -153,7 +171,7 @@ function DefaultPointRenderer.createPhotoView(photo, photoDisplayWidth, photoDis
   -- This prevents the keyboard focus from being moved by unintentionally clicking on the photo
   photoView.mouse_down = function() return true  end
 
-  return photoView
+  return photoView, markerSource
 end
 
 --[[----------------------------------------------------------------------------
@@ -203,6 +221,16 @@ function DefaultPointRenderer.getNormalizedDimensions(photo, metadata)
   return originalWidth, originalHeight, cropWidth, cropHeight
 end
 
+-- The delegates that report only a pixel use this same rule at viewer
+-- creation and at mask launch, even if the viewer preference just changed.
+local function pixelFrame(cropWidth, cropHeight, size)
+  local small = size == FocusPointPrefs.focusBoxSize[FocusPointPrefs.focusBoxSizeSmall]
+  local kind = small and DefaultDelegates.POINTTYPE_AF_FOCUS_PIXEL
+    or DefaultDelegates.POINTTYPE_AF_FOCUS_PIXEL_BOX
+  local side = math.min(cropWidth, cropHeight) * size
+  return kind, side, side
+end
+
 --[[----------------------------------------------------------------------------
   public table pointsTable
   createFocusFrame(int x, int y, int w, int h)
@@ -219,14 +247,8 @@ function DefaultPointRenderer.createFocusFrame(x, y, w, h)
 
   if not (w and h) then
     -- focus frame dimensions have not been given -> handle as focus-pixel point
-    if prefs.focusBoxSize == FocusPointPrefs.focusBoxSize[FocusPointPrefs.focusBoxSizeSmall] then
-      pointType = DefaultDelegates.POINTTYPE_AF_FOCUS_PIXEL
-    else
-      pointType = DefaultDelegates.POINTTYPE_AF_FOCUS_PIXEL_BOX
-    end
     local cropWidth, cropHeight = Utils.parseDimens(GlobalDefs.currentPhoto:getFormattedMetadata("croppedDimensions"))
-    w = math.min(cropWidth, cropHeight) * prefs.focusBoxSize
-    h = w
+    pointType, w, h = pixelFrame(cropWidth, cropHeight, prefs.focusBoxSize)
   else
      pointType = DefaultDelegates.POINTTYPE_AF_FOCUS_BOX
   end
@@ -258,62 +280,93 @@ function DefaultPointRenderer.cleanup()
   MogrifyUtils.cleanup()
 end
 
---[[----------------------------------------------------------------------------
-  private table
-  prepareRendering(table photo, int photoDisplayWidth, int photoDisplayHeight, table metadata)
+-- Only the viewer decodes camera metadata. Delegates can use the current
+-- camera, FocusInfo, mapping files and (on Olympus) a binary ExifTool query.
+local function decodePoints(photo, metadata)
+  local status = FocusInfo
+  status.missingMetadata = DefaultDelegates.cameraMake  == "unknown" and
+                              DefaultDelegates.cameraModel == "unknown"
 
-  Prepare raw focus data for rendering: apply crop factor, rotation, etc
-  photo              - the selected catalog photo
-  photoDisplayWidth,
-  photoDisplayHeight - the width and height that the photo view is going to display as.
-  metadata           - metadata of the photo
-
-  Returns a table with detailed focus point rendering data:
-  - points: array with  Center-, TopLeft-, TopRight-, BottonLeft-, BottonRight- point
-  - rotation: user + crop rotation
-  - userMirroring
-  - template: template discribing the focus-point(s). See DefaultDelegates.lua
-  - useSmallIcons
-------------------------------------------------------------------------------]]
-function prepareRendering(photo, photoDisplayWidth, photoDisplayHeight, metadata,
-    statusTable, includeExcludedMarkers)
-
-  local status = statusTable or FocusInfo
-  if statusTable then
-    -- Keep geometry-only callers isolated from FocusInfo's dialog-wide state.
-    status.missingMetadata = false
-    status.cameraMakerSupported = false
-    status.cameraModelSupported = false
-    status.makerNotesFound = false
-    status.manualFocusUsed = false
-    status.focusPointsInFocus = false
-    status.focusPointsSelected = false
-    status.focusPointsInvisible = false
-    status.focusPointsMisaligned = false
-    status.subjectOrFaceDetected = false
-    status.severeErrorEncountered = false
-    status.cropMode = false
-  else
-    -- Preserve the existing viewer behavior and default status target.
-    FocusInfo.initialize()
+  if status.missingMetadata then
+    -- the image file is probably an export w/o any metadata
+    Log.logError("DefaultPointRenderer", "Image file does not contain camera specific metadata")
+    return nil
   end
 
-  local originalWidth, originalHeight,cropWidth, cropHeight = DefaultPointRenderer.getNormalizedDimensions(photo, metadata)
-  local userRotation, userMirroring = getUserRotationAndMirroring(photo, metadata)
+  status.cameraMakerSupported = DefaultPointRenderer.funcGetAfPoints ~= nil
+  if not status.cameraMakerSupported then
+    Log.logError("DefaultPointRenderer", "Camera maker is not supported")
+    return nil
+  end
 
-  -- We read the rotation written in the Exif just for logging as it happens that the Lightroom rotation already includes it which is pretty handy
-  local exifRotation = getShotOrientation(photo, metadata)
+  status.cameraModelSupported = DefaultPointRenderer.funcModelSupported(DefaultDelegates.cameraModel)
+  if not status.cameraModelSupported then
+    Log.logError("DefaultPointRenderer", "Camera model is not supported")
+    return nil
+  end
 
+  status.makerNotesFound = DefaultPointRenderer.funcMakerNotesFound(photo, metadata)
+  if not status.makerNotesFound then
+    Log.logError("DefaultPointRenderer",
+     "Makernotes section with AF information not found")
+    Log.logWarn("DefaultPointRenderer", FocusInfo.msgImageFileNotOoc)
+    return nil
+  end
+
+  status.manualFocusUsed = DefaultPointRenderer.funcManualFocusUsed(photo, metadata)
+
+  local pointsTable = DefaultPointRenderer.funcGetAfPoints(photo, metadata)
+  if not pointsTable then
+    Log.logWarn("DefaultPointRenderer", "GetAfPoints: Nothing found to be visualized")
+  end
+  return pointsTable
+end
+
+-- Keep only the geometric Develop settings, never the full adjustment table.
+local function geometrySettings(photo)
+  local settings = photo:getDevelopSettings()
+  local result = {}
+  for _, key in ipairs({
+    "CropLeft", "CropRight", "CropTop", "CropBottom", "CropAngle",
+    "PerspectiveUpright", "PerspectiveVertical", "PerspectiveHorizontal",
+    "PerspectiveRotate", "PerspectiveAspect", "PerspectiveScale",
+    "PerspectiveX", "PerspectiveY", "CropConstrainToWarp",
+    "LensProfileEnable", "LensProfileDistortionScale", "LensManualDistortionAmount",
+  }) do result[key] = settings[key] end
+  return result
+end
+
+local function sourceGeometry(photo, metadata)
+  local w, h, cw, ch = DefaultPointRenderer.getNormalizedDimensions(photo, metadata)
+  local rotation, mirror = getUserRotationAndMirroring(photo, metadata)
+  return {
+    originalWidth = w, originalHeight = h, cropWidth = cw, cropHeight = ch,
+    rotation = rotation, mirror = mirror, apple = photo:getFormattedMetadata("cameraMake") == "Apple",
+    exifRotation = getShotOrientation(photo, metadata), orientation = metadata.Orientation,
+    develop = geometrySettings(photo),
+  }
+end
+
+-- Projection may yield once per point. All camera decisions have already
+-- been made, and the mask path uses only its own inputs and status.
+local function projectPoints(source, photoDisplayWidth, photoDisplayHeight,
+    status, appearance, includeExcludedMarkers)
+  local pointsTable = source.decoded
+  if not pointsTable then return nil end
+  local originalWidth, originalHeight = source.originalWidth, source.originalHeight
+  local cropWidth, cropHeight = source.cropWidth, source.cropHeight
+  local userRotation, userMirroring = source.rotation, source.mirror
+  local exifRotation = source.exifRotation
   -- Workaround for some out-of-camera iPhone JPEGs:
   -- Portrait images may not contain usable orientation information in either Lightroom metadata or EXIF,
   -- so infer the rotation from the displayed image dimensions.
-  if photo:getFormattedMetadata("cameraMake") == "Apple" then
+  if source.apple then
     if photoDisplayWidth < photoDisplayHeight and userRotation == 0 then
       userRotation = -90
     end
   end
 
-  local developSettings = photo:getDevelopSettings()
+  local developSettings = source.develop
   local cropRotation = developSettings["CropAngle"]
   local cropLeft = developSettings["CropLeft"]
   local cropTop = developSettings["CropTop"]
@@ -356,91 +409,12 @@ function prepareRendering(photo, photoDisplayWidth, photoDisplayHeight, metadata
 
   local inverseResultingTransformation = a.inverse(resultingTransformation)
 
-  --[[------------------------------------------------------
-   Execute dedicated code (makerDelegates) to read AF information from EXIF makernotes and create table of focus points
-   Table format: { focusPointType, x, y, width, height }
-  --]]
-
-  status.missingMetadata = DefaultDelegates.cameraMake  == "unknown" and
-                              DefaultDelegates.cameraModel == "unknown"
-
-  if status.missingMetadata then
-    -- the image file is probably an export w/o any metadata
-    Log.logError("DefaultPointRenderer", "Image file does not contain camera specific metadata")
-    return nil
-  end
-
-  status.cameraMakerSupported = DefaultPointRenderer.funcGetAfPoints ~= nil
-  if not status.cameraMakerSupported then
-    Log.logError("DefaultPointRenderer", "Camera maker is not supported")
-    return nil
-  end
-
-  status.cameraModelSupported = DefaultPointRenderer.funcModelSupported(DefaultDelegates.cameraModel)
-  if not status.cameraModelSupported then
-    Log.logError("DefaultPointRenderer", "Camera model is not supported")
-    return nil
-  end
-
-  status.makerNotesFound = DefaultPointRenderer.funcMakerNotesFound(photo, metadata)
-  if not status.makerNotesFound then
-    Log.logError("DefaultPointRenderer",
-     "Makernotes section with AF information not found")
-    Log.logWarn("DefaultPointRenderer", FocusInfo.msgImageFileNotOoc)
-    return nil
-  end
-
-  status.manualFocusUsed = DefaultPointRenderer.funcManualFocusUsed(photo, metadata)
-
-  local pointsTable
-  if DefaultPointRenderer.funcGetAfPoints then
-    if statusTable then
-      -- Existing camera delegates report a few decoding flags through the
-      -- FocusInfo singleton. Isolate that legacy side channel around the call.
-      local statusKeys = {
-        "missingMetadata", "cameraMakerSupported", "cameraModelSupported",
-        "makerNotesFound", "manualFocusUsed", "focusPointsInFocus",
-        "focusPointsSelected", "focusPointsInvisible", "focusPointsMisaligned",
-        "subjectOrFaceDetected", "severeErrorEncountered", "cropMode",
-      }
-      local savedStatus = {}
-      for _, key in ipairs(statusKeys) do savedStatus[key] = FocusInfo[key] end
-      FocusInfo.initialize()
-      for _, key in ipairs(statusKeys) do
-        FocusInfo[key] = status[key]
-      end
-      local ok, result = LrTasks.pcall(
-        DefaultPointRenderer.funcGetAfPoints, photo, metadata)
-      for _, key in ipairs(statusKeys) do
-        status[key] = FocusInfo[key]
-        FocusInfo[key] = savedStatus[key]
-      end
-      if not ok then error(result) end
-      pointsTable = result
-    else
-      -- The viewer keeps the established delegate call and FocusInfo behavior.
-      pointsTable = DefaultPointRenderer.funcGetAfPoints(photo, metadata)
-    end
-    if not pointsTable then
-      Log.logWarn("DefaultPointRenderer", "GetAfPoints: Nothing found to be visualized")
-      return nil
-    end
-  else
-    Log.logError("DefaultPointRenderer", "Internal error: no delegate assigned")
-    status.severeErrorEncountered = true
-    return nil
-  end
-
-  --[[------------------------------------------------------
-    Transform focus points (type and coordinates related to original image)
-    to coordinate system for the edited (cropped, rotated etc.) image
-  --]]------------------------------------------------------
-
   local fpTable = {  }
 
   if pointsTable then
+    local focused, selected, inactive = 0, 0, 0
     local pointsToRender = pointsTable.points
-    if prefs.inactiveAfPointColor == "invisible" and not includeExcludedMarkers then
+    if appearance.inactiveAfPointColor == "invisible" and not includeExcludedMarkers then
       pointsToRender = {}
       for _, point in pairs(pointsTable.points) do
         if point.pointType ~= DefaultDelegates.POINTTYPE_AF_INACTIVE then
@@ -516,7 +490,7 @@ function prepareRendering(photo, photoDisplayWidth, photoDisplayHeight, metadata
       table.insert(fpTable, {
         pointType = point.pointType,
         includedByVisibility = not (includeExcludedMarkers
-          and prefs.inactiveAfPointColor == "invisible"
+          and appearance.inactiveAfPointColor == "invisible"
           and point.pointType == DefaultDelegates.POINTTYPE_AF_INACTIVE),
         sourceWidth = point.width,
         sourceHeight = point.height,
@@ -529,24 +503,60 @@ function prepareRendering(photo, photoDisplayWidth, photoDisplayHeight, metadata
 
       -- Detect focus frames that extend beyond the visible image area
       if point.pointType:find("^af_focus") then
+        focused = focused + 1
         -- only perform this check for focus points
         status.focusPointsInvisible =
         status.focusPointsInvisible or
           tlX<0 or blX<0 or tlY<0 or trY<0 or
           trX>photoDisplayWidth or brX >photoDisplayWidth or
           blY>photoDisplayHeight or brY>photoDisplayHeight
+      elseif point.pointType == DefaultDelegates.POINTTYPE_AF_SELECTED then
+        selected = selected + 1
+      elseif point.pointType == DefaultDelegates.POINTTYPE_AF_INACTIVE then
+        inactive = inactive + 1
       end
 
       -- To prevent UI freeze and keep plugin responsive
       LrTasks.yield()
     end
 
+    Log.logInfo("DefaultPointRenderer", string.format(
+      "Placed %d markers (in focus=%d, selected only=%d, inactive=%d, other=%d)",
+      #fpTable, focused, selected, inactive, #fpTable - focused - selected - inactive))
+
     -- If the photo been transformed this will trigger a warning that focus points may be misaligned
-    status.focusPointsMisaligned = Straighten.hasTransformSettings(developSettings)
+    status.focusPointsMisaligned = Straighten.hasTransformSettings(source.develop)
 
   end
 
   return fpTable
+end
+
+function prepareRendering(photo, photoDisplayWidth, photoDisplayHeight, metadata)
+  FocusInfo.initialize()
+  local source = sourceGeometry(photo, metadata)
+  source.photo = photo
+  source.decoded = decodePoints(photo, metadata)
+  -- Capture before viewer clipping changes the viewport-dependent flags.
+  -- Early exits in decodePoints leave some viewer fields from the last photo.
+  source.status = {
+    missingMetadata = FocusInfo.missingMetadata,
+    cameraMakerSupported = false, cameraModelSupported = false,
+    makerNotesFound = false, manualFocusUsed = false,
+    focusPointsInFocus = FocusInfo.focusPointsInFocus,
+    focusPointsSelected = FocusInfo.focusPointsSelected,
+    subjectOrFaceDetected = FocusInfo.subjectOrFaceDetected,
+    severeErrorEncountered = FocusInfo.severeErrorEncountered,
+    cropMode = FocusInfo.cropMode,
+    focusPointsInvisible = false, focusPointsMisaligned = false,
+  }
+  local status = source.status
+  if not status.missingMetadata then status.cameraMakerSupported = FocusInfo.cameraMakerSupported end
+  if status.cameraMakerSupported then status.cameraModelSupported = FocusInfo.cameraModelSupported end
+  if status.cameraModelSupported then status.makerNotesFound = FocusInfo.makerNotesFound end
+  if status.makerNotesFound then status.manualFocusUsed = FocusInfo.manualFocusUsed end
+  return projectPoints(source, photoDisplayWidth, photoDisplayHeight,
+    FocusInfo, prefs, false), source
 end
 
 --[[----------------------------------------------------------------------------
@@ -557,7 +567,7 @@ end
   Apply the exact color and rotation asset selection used by createPointView.
 ------------------------------------------------------------------------------]]
 local function resolvePointAsset(iconFileTemplate, rotation,
-    horizontalMirroring, angleStep, colorPreference)
+    horizontalMirroring, angleStep, colorPreference, appearance)
   local fileRotationStr
   if angleStep and angleStep ~= 0 then
     local closestAngle = (angleStep * math.floor(0.5 + rotation / angleStep)) % 360
@@ -569,7 +579,7 @@ local function resolvePointAsset(iconFileTemplate, rotation,
   end
 
   local _, placeholderCount = string.gsub(iconFileTemplate, "%%s", "")
-  local iconColor = colorPreference and prefs[colorPreference]
+  local iconColor = colorPreference and (appearance or prefs)[colorPreference]
   local fileName
   if placeholderCount == 2 then
     fileName = string.format(iconFileTemplate, iconColor, fileRotationStr)
@@ -586,39 +596,87 @@ local function resolvePointAsset(iconFileTemplate, rotation,
   return fileName, tonumber(assetRotation) or 0
 end
 
---[[----------------------------------------------------------------------------
-  public table geometry, table status
-  getPreparedMarkerGeometry(table photo, int displayWidth, int displayHeight,
-      table metadata)
+-- Snapshot the small decoded input at click time. No catalog object, EXIF
+-- table, renderer functions or viewer property table enters the projection.
+local function copyFields(t)
+  local copy = {}
+  for k, v in pairs(t) do copy[k] = type(v) == "table" and copyFields(v) or v end
+  return copy
+end
 
-  Run the existing camera-specific AF decoding and coordinate preparation,
-  without creating Lightroom views or invoking a platform renderer. Coordinates
-  are returned both in display pixels and normalized to the supplied viewport.
-  The caller must first select the camera delegate with
-  PointsRendererFactory.createRenderer(photo), as createPhotoView() does.
-------------------------------------------------------------------------------]]
-function DefaultPointRenderer.getPreparedMarkerGeometry(photo, displayWidth,
-    displayHeight, metadata)
-  if not photo then return nil, "A Lightroom photo object is required" end
+function DefaultPointRenderer.captureMarkerInputs(photo, source)
+  if not source or source.photo ~= photo then return nil end
+  local input = {}
+  for key, value in pairs(source) do
+    if key ~= "photo" and key ~= "decoded" then
+      input[key] = type(value) == "table" and copyFields(value) or value
+    end
+  end
+  local appearance = { displayMode = prefs.displayMode, inactiveAfPointColor = prefs.inactiveAfPointColor }
+  input.appearance = appearance
+  if source.decoded then
+    local points, templates = {}, {}
+    for _, point in pairs(source.decoded.points) do
+      local kind, width, height = point.pointType, point.width, point.height
+      if kind == DefaultDelegates.POINTTYPE_AF_FOCUS_PIXEL
+          or kind == DefaultDelegates.POINTTYPE_AF_FOCUS_PIXEL_BOX then
+        kind, width, height = pixelFrame(input.cropWidth, input.cropHeight, prefs.focusBoxSize)
+      end
+      points[#points + 1] = { pointType = kind, x = point.x, y = point.y,
+        width = width, height = height }
+      if not templates[kind] then
+        local original = source.decoded.pointTemplates[kind]
+        if not original then return nil end
+        local template = copyFields(original)
+        templates[kind] = template
+        if template.colorPreference then
+          appearance[template.colorPreference] = prefs[template.colorPreference]
+        end
+      end
+    end
+    input.decoded = { points = points, pointTemplates = templates }
+  end
+  return input
+end
+
+-- Compare the captured photo only, never the catalog selection.
+function DefaultPointRenderer.markerSourceMatches(photo, input, width, height)
+  if width and height then
+    -- Use display-oriented dimensions here, not the normalized camera axes.
+    -- Allow pixel rounding on either edge of a cropped export.
+    local w, h = Utils.parseDimens(photo:getFormattedMetadata("croppedDimensions"))
+    if math.abs(w * height - h * width) > w + h then return false end
+  end
+  local current = sourceGeometry(photo, { Orientation = input.orientation })
+  for key, value in pairs(current) do
+    if key ~= "develop" and input[key] ~= value then return false end
+  end
+  for key, value in pairs(current.develop) do
+    if input.develop[key] ~= value then return false end
+  end
+  for key, value in pairs(input.develop) do
+    if current.develop[key] ~= value then return false end
+  end
+  return true
+end
+
+function DefaultPointRenderer.getPreparedMarkerGeometry(input, displayWidth, displayHeight)
+  if not input then return nil, "No captured focus point data" end
   if type(displayWidth) ~= "number" or displayWidth <= 0
       or type(displayHeight) ~= "number" or displayHeight <= 0 then
     return nil, "Positive display dimensions are required"
   end
-  if type(metadata) ~= "table" then
-    return nil, "Photo metadata is required"
-  end
-
-  local status = {}
-  local prepared = prepareRendering(photo, displayWidth, displayHeight,
-    metadata, status, true)
+  local status = copyFields(input.status)
+  local appearance = input.appearance
+  local prepared = projectPoints(input, displayWidth, displayHeight, status, appearance, true)
   local geometry = {
     coordinateSpace = "display-viewport",
     displayWidth = displayWidth,
     displayHeight = displayHeight,
-    markerStyle = prefs.displayMode == FocusPointPrefs.displayModeDirect
+    markerStyle = appearance.displayMode == FocusPointPrefs.displayModeDirect
       and "corner-icons" or "solid-rectangles",
     status = status,
-    inactivePointsVisible = prefs.inactiveAfPointColor ~= "invisible",
+    inactivePointsVisible = appearance.inactiveAfPointColor ~= "invisible",
     markers = {},
   }
   if not prepared then return geometry end
@@ -644,7 +702,7 @@ function DefaultPointRenderer.getPreparedMarkerGeometry(photo, displayWidth,
   }
 
   local function markerColorName(colorPreference, centerTemplate, cornerTemplate)
-    local name = colorPreference and prefs[colorPreference]
+    local name = colorPreference and appearance[colorPreference]
     if name and name ~= "invisible" then return name end
     local template = cornerTemplate or centerTemplate
     if not template then return nil end
@@ -693,7 +751,7 @@ function DefaultPointRenderer.getPreparedMarkerGeometry(photo, displayWidth,
       end
       local relativeAssetPath, assetRotation = resolvePointAsset(
         assetTemplate.fileTemplate, rotation, marker.userMirroring,
-        angleStep, colorPreference)
+        angleStep, colorPreference, appearance)
       table.insert(primitives, {
         type = primitiveType,
         assetPath = LrPathUtils.child(_PLUGIN.path, relativeAssetPath),
@@ -765,7 +823,7 @@ function DefaultPointRenderer.getPreparedMarkerGeometry(photo, displayWidth,
       visible = anyPrimitiveVisible,
       exclusionReason = markerExclusionReason,
       colorPreference = colorPreference,
-      color = colorPreference and prefs[colorPreference] or nil,
+      color = colorPreference and appearance[colorPreference] or nil,
       rectangleColorRgb = colorRgb,
       rectangleStrokeWidth = cornerTemplate
         and (string.find(cornerTemplate.fileTemplate, "fat", 1, true) and 3 or 2)

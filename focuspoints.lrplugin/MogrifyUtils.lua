@@ -62,6 +62,75 @@ local colorMap = {
   orange  = "orange",
 }
 
+local function getJpegDimensions(data)
+  -- Shared by preview validation and optional on-disk diagnostics.
+  if #data < 4 then return nil, nil end
+
+  -- verify JPEG SOI marker
+  if data:byte(1) ~= 0xFF or data:byte(2) ~= 0xD8 then
+    return nil, nil
+  end
+
+  local i = 3  -- skip SOI marker, start at first segment
+  while i < #data - 8 do
+    -- each segment must start with 0xFF
+    if data:byte(i) ~= 0xFF then
+      return nil, nil  -- lost sync, invalid JPEG
+    end
+
+    local marker = data:byte(i + 1)
+
+    -- skip any 0xFF padding bytes
+    if marker == 0xFF then
+      i = i + 1
+    -- skip standalone markers with no length field
+    elseif marker == 0xD8 or marker == 0xD9 or
+           (marker >= 0xD0 and marker <= 0xD7) then
+      i = i + 2
+    -- SOF markers contain dimensions
+    elseif (marker >= 0xC0 and marker <= 0xCF) and
+            marker ~= 0xC4 and marker ~= 0xC8 and marker ~= 0xCC then
+      -- SOF structure: FF, marker, length(2), precision(1), height(2), width(2)
+      if i + 8 <= #data then
+        local h = data:byte(i + 5) * 256 + data:byte(i + 6)
+        local w = data:byte(i + 7) * 256 + data:byte(i + 8)
+        return w, h
+      end
+      return nil, nil
+    else
+      -- regular segment: skip over it using its length field
+      if i + 3 > #data then return nil, nil end
+      local segLen = data:byte(i + 2) * 256 + data:byte(i + 3)
+      if segLen < 2 then return nil, nil end  -- sanity check
+      i = i + 2 + segLen
+    end
+  end
+
+  return nil, nil
+end
+
+local function macDiagnostics()
+  if not MAC_ENV then return false end
+  local level = LrPrefs.prefsForPlugin(nil).loggingLevel
+  return level == "DEBUG" or level == "FULL"
+end
+
+-- A failed diagnostic read must not change the renderer's control flow.
+local function inspectJpeg(stage, path)
+  local ok, data = LrTasks.pcall(function()
+    local exists = LrFileUtils.exists(path)
+    local bytes = exists and LrFileUtils.readFile(path) or nil
+    local w, h
+    if bytes then w, h = getJpegDimensions(bytes) end
+    Log.logDebug("Mogrify", string.format("%s path=%s exists=%s bytes=%s JPEG=%sx%s",
+      stage, path, tostring(exists), bytes and tostring(#bytes) or "unknown",
+      tostring(w or "?"), tostring(h or "?")))
+    return bytes
+  end)
+  if ok then return data end
+  Log.logDebug("Mogrify", stage .. " inspection failed for " .. path .. ": " .. tostring(data))
+end
+
 local function shellQuote(value)
   return "'" .. string.gsub(value, "'", "'\\''") .. "'"
 end
@@ -173,6 +242,15 @@ local function mogrifyExecute(photo, params)
   local returnCode
   local errorOutput
   local stderrPath
+  local diagnostics = macDiagnostics()
+  local input, imagePath
+  if diagnostics then
+    imagePath = tempFileName
+    input = inspectJpeg("Input", imagePath)
+    local ok, script = LrTasks.pcall(LrFileUtils.readFile, scriptName)
+    Log.logDebug("Mogrify", "Script " .. scriptName .. (ok and " contents:\n" or " read failed: ")
+      .. tostring(script) .. " [end script]")
+  end
   if WIN_ENV then
     -- Preserve the established Windows command construction and execution.
     commandLine = '\"' .. mogrifyPath .. '\"' .. ' -script ' .. '\"' .. scriptName .. '\"'
@@ -188,7 +266,12 @@ local function mogrifyExecute(photo, params)
     commandLine = shellQuote(mogrifyPath) .. ' -script ' ..
       shellQuote(scriptName) .. ' 2> ' .. shellQuote(stderrPath)
     Log.logDebug("Mogrify", commandLine)
+    if diagnostics then Log.flush() end
     local executeOk, result = LrTasks.pcall(LrTasks.execute, commandLine)
+    if diagnostics then
+      Log.logDebug("Mogrify", "ImageMagick executeOk=" .. tostring(executeOk) ..
+        (executeOk and " returnCode=" or " exception=") .. tostring(result))
+    end
     if executeOk then
       returnCode = result
     else
@@ -196,11 +279,23 @@ local function mogrifyExecute(photo, params)
     end
     if LrFileUtils.exists(stderrPath) then
       local capturedError = LrFileUtils.readFile(stderrPath)
+      if diagnostics then
+        Log.logDebug("Mogrify", "stderr: " .. (capturedError == "" and "<empty>"
+          or capturedError or "<unreadable>"))
+      end
       if capturedError and capturedError ~= "" then
         errorOutput = (errorOutput and errorOutput .. "\n" or "") .. capturedError
       end
+    elseif diagnostics then
+      Log.logDebug("Mogrify", "stderr file missing: " .. stderrPath)
     end
     cleanupFile(stderrPath, "ImageMagick error output")
+    if diagnostics then
+      local output = inspectJpeg("Output", imagePath)
+      if input and output then
+        Log.logDebug("Mogrify", "In-place JPEG bytes changed=" .. tostring(input ~= output))
+      end
+    end
   end
 
   local succeeded = returnCode == 0
@@ -247,6 +342,9 @@ local function writeToDisk(photo, xSize, ySize)
   if  prefs.displayMode == FocusPointPrefs.displayModeExport
   or (prefs.secondScreenMode and prefs.displayMode == FocusPointPrefs.displayModePreview
                             and LrApplicationView.getCurrentModuleName() == "develop") then
+    if MAC_ENV and prefs.displayMode == FocusPointPrefs.displayModePreview then
+      Log.logDebug("Mogrify", "Preview -> Export: Second Screen in Develop")
+    end
     return exportPhoto(photo, xSize, ySize)
   else
     return exportPreview(photo, xSize, ySize)
@@ -281,53 +379,6 @@ function exportPreview(photo, xSize, ySize)
     errorText = "Internal error: Preview cannot be obtained for a deleted photo."
     Log.logWarn("Mogrify", errorText)
     return nil, FocusPointPrefs.displayModePreview, errorText
-  end
-
-  local function getJpegDimensions(data)
-    -- Helper function to retrieve the dimensions of the image returned by requestJpegThumbnail()
-    if #data < 4 then return nil, nil end
-
-    -- verify JPEG SOI marker
-    if data:byte(1) ~= 0xFF or data:byte(2) ~= 0xD8 then
-      return nil, nil
-    end
-
-    local i = 3  -- skip SOI marker, start at first segment
-    while i < #data - 8 do
-      -- each segment must start with 0xFF
-      if data:byte(i) ~= 0xFF then
-        return nil, nil  -- lost sync, invalid JPEG
-      end
-
-      local marker = data:byte(i + 1)
-
-      -- skip any 0xFF padding bytes
-      if marker == 0xFF then
-        i = i + 1
-      -- skip standalone markers with no length field
-      elseif marker == 0xD8 or marker == 0xD9 or
-             (marker >= 0xD0 and marker <= 0xD7) then
-        i = i + 2
-      -- SOF markers contain dimensions
-      elseif (marker >= 0xC0 and marker <= 0xCF) and
-              marker ~= 0xC4 and marker ~= 0xC8 and marker ~= 0xCC then
-        -- SOF structure: FF, marker, length(2), precision(1), height(2), width(2)
-        if i + 8 <= #data then
-          local h = data:byte(i + 5) * 256 + data:byte(i + 6)
-          local w = data:byte(i + 7) * 256 + data:byte(i + 8)
-          return w, h
-        end
-        return nil, nil
-      else
-        -- regular segment: skip over it using its length field
-        if i + 3 > #data then return nil, nil end
-        local segLen = data:byte(i + 2) * 256 + data:byte(i + 3)
-        if segLen < 2 then return nil, nil end  -- sanity check
-        i = i + 2 + segLen
-      end
-    end
-
-    return nil, nil
   end
 
   local function isBlankImage(data)
@@ -460,6 +511,10 @@ function exportPreview(photo, xSize, ySize)
             ok, fileError = localFile:write(data)
             localFile:close()
           end
+          if macDiagnostics() then
+            Log.logDebug("Mogrify", "Primary preview write " .. previewFileName ..
+              (ok and " succeeded" or (" failed: " .. tostring(fileError))))
+          end
 
           -- In debugging mode, save a copy of the response from requestJpegThumbnail()
           if prefs.loggingLevel == "DEBUG" then
@@ -516,6 +571,7 @@ function exportPreview(photo, xSize, ySize)
         LrTasks.sleep(POLL_INTERVAL)
       end
       if timeoutReached(startTime, RETRY_TIMEOUT) then
+        if MAC_ENV then Log.logDebug("Mogrify", "Preview -> Export: retry limit reached") end
         return exportPhoto(photo, xSize, ySize)
 --[[ @TODO Remove later - behavior changed in V4 PRE 5: return exported image instead of error message
 
@@ -746,6 +802,10 @@ end
 ------------------------------------------------------------------------------]]
 function MogrifyUtils.cleanup()
   if tempFileName then
+    if macDiagnostics() then
+      Log.logDebug("Mogrify", "Releasing viewer image " .. tempFileName)
+      Log.flush()
+    end
     if cleanupFile(tempFileName, "Mogrify temporary image") then
       tempFileName = nil
     end

@@ -545,7 +545,10 @@ local function pluginStatus()
                   title = "Check log",
                   tooltip = "Click to open log file (L)",
                   font = "<system>",
-                  action = function() Utils.openFileInApp(Log.getLogFileName()) end,
+                  action = function()
+                    Log.flush()
+                    Utils.openFileInApp(Log.getLogFileName())
+                  end,
                 },
               },
               updateMessage,

@@ -92,7 +92,7 @@ function FujifilmDelegates.getAfPoints(photo, metadata)
   local focusPoint = ExifUtils.findValue(metadata, metaKeyFocusPixel)
   if focusPoint then
     Log.logInfo("Fujifilm",
-      string.format("Focus point tag '%s' found", metaKeyFocusPixel, focusPoint))
+      string.format("Focus point tag '%s' found: '%s'", metaKeyFocusPixel, focusPoint))
   else
     Log.logError("Fujifilm",
       string.format("Focus point tag '%s' not found", metaKeyFocusPixel))
@@ -130,7 +130,9 @@ function FujifilmDelegates.getAfPoints(photo, metadata)
   local xScale = orgPhotoWidth / imageWidth
   local yScale = orgPhotoHeight / imageHeight
 
-  Log.logInfo("Fujifilm", "AF points detected at [" .. math.floor(x * xScale) .. ", " .. math.floor(y * yScale) .. "]")
+  Log.logInfo("Fujifilm",
+    string.format("AF point detected at [%s, %s]",
+      math.floor(x * xScale), math.floor(y * yScale)))
 
   -- the only real focus point is this - the below code just checks for visualization frames
   FocusInfo.focusPointsInFocus = true
@@ -148,7 +150,9 @@ function FujifilmDelegates.getAfPoints(photo, metadata)
           local y1 = coordinatesTable[4 * (i-1) + 2] * yScale
           local x2 = coordinatesTable[4 * (i-1) + 3] * xScale
           local y2 = coordinatesTable[4 * (i-1) + 4] * yScale
-          Log.logInfo("Fujifilm", "Face detected at [" .. math.floor((x1 + x2) / 2) .. ", " .. math.floor((y1 + y2) / 2) .. "]")
+          Log.logInfo("Fujifilm",
+            string.format("Face detected at [%s, %s]",
+              math.floor((x1 + x2) / 2), math.floor((y1 + y2) / 2)))
           table.insert(result.points, {
             pointType = DefaultDelegates.POINTTYPE_FACE,
             x = (x1 + x2) / 2,
@@ -178,7 +182,9 @@ function FujifilmDelegates.getAfPoints(photo, metadata)
         local y1 = coordinatesTable[4 * (i-1) + 2] * yScale
         local x2 = coordinatesTable[4 * (i-1) + 3] * xScale
         local y2 = coordinatesTable[4 * (i-1) + 4] * yScale
-        Log.logInfo("Fujifilm", "Subject detected at [" .. math.floor((x1 + x2) / 2) .. ", " .. math.floor((y1 + y2) / 2) .. "]")
+        Log.logInfo("Fujifilm",
+          string.format("Subject detected at [%s, %s]",
+            math.floor((x1 + x2) / 2), math.floor((y1 + y2) / 2)))
         table.insert(result.points, {
           pointType = DefaultDelegates.POINTTYPE_FACE,
           x = (x1 + x2) / 2,
@@ -209,7 +215,9 @@ function FujifilmDelegates.getAfPoints(photo, metadata)
           local y1 = croptopleftTable[2] * yScale
           local x2 = (cropsizeTable[1]+croptopleftTable[1]) * xScale
           local y2 = (cropsizeTable[2]+croptopleftTable[2]) * yScale
-          Log.logInfo("Fujifilm", "Crop area at [" .. math.floor((x1 + x2) / 2) .. ", " .. math.floor((y1 + y2) / 2) .. "]")
+          Log.logInfo("Fujifilm",
+            string.format("Crop area at [%s, %s]",
+              math.floor((x1 + x2) / 2), math.floor((y1 + y2) / 2)))
           table.insert(result.points, {
             pointType = DefaultDelegates.POINTTYPE_CROP,
             x = (x1 + x2) / 2,

@@ -29,6 +29,7 @@ local LrColor               = import  'LrColor'
 local LrDialogs             = import  'LrDialogs'
 local LrPrefs               = import  'LrPrefs'
 local LrProgressScope       = import  'LrProgressScope'
+local LrFunctionContext     = import  'LrFunctionContext'
 local LrTasks               = import  'LrTasks'
 local LrView                = import  'LrView'
 
@@ -49,7 +50,9 @@ local prefs   = LrPrefs.prefsForPlugin( nil )
   Reads the 'RollAngle' tag from the selected photo's metadata
   and applies an according correction via Lightroom's CropAngle setting
 ------------------------------------------------------------------------------]]
-local function straightenImages()
+local function straightenImages(context)
+  context:addCleanupHandler(Log.close)
+
 
   local catalog = LrApplication.activeCatalog()
 
@@ -281,10 +284,14 @@ local function straightenImages()
   progress:done()
 
   -- Display summary
+  Log.flush()
   showSummary(stats, Log.getLogFileName())
 
 end
 
-LrTasks.startAsyncTask( straightenImages )
+
+LrTasks.startAsyncTask(function()
+  LrFunctionContext.callWithContext("straightenImages", straightenImages)
+end)
 
 return StraightenImages

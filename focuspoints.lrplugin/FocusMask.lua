@@ -38,10 +38,7 @@ local LrSystemInfo    = import 'LrSystemInfo'
 local LrPrefs         = import 'LrPrefs'
 
 local Log = require 'Log'
-local ExifUtils = require 'ExifUtils'
-local DefaultDelegates = require 'DefaultDelegates'
 local DefaultPointRenderer = require 'DefaultPointRenderer'
-local PointsRendererFactory = require 'PointsRendererFactory'
 local FocusPointPrefs = require 'FocusPointPrefs'
 local PlatformUtils = require 'PlatformUtils'
 
@@ -55,6 +52,15 @@ local MASK_OPACITY_STEP_PERCENT = 5
 local MASK_OPACITY_DEFAULT_PERCENT = 40
 -- LrView sliders report value changes but expose no interaction-ended event.
 -- Coalesce drag updates until the value has been idle for this interval.
+local PROGRESS_DELAY = 0.30
+local PROCESS_CAPTION = {
+  export = "Exporting image…",
+  resize = "Preparing image…",
+  analyze = "Analyzing image sharpness…",
+  render = "Generating focus mask…",
+  composite = "Applying focus mask…",
+  ["render-markers"] = "Drawing focus points…",
+}
 local SENSITIVITY_IDLE_DELAY = 0.45
 local OPACITY_IDLE_DELAY = 0.9
 -- FocusMaskLab's default Combined weights. These are internal settings and
@@ -96,23 +102,6 @@ local function colorFromPreference(value)
   }
   return colorNames[string.lower(tostring(value or ""))]
 end
-
-local function clearRetainedSettings(prefs)
-  prefs[RETAINED_QUALITY_PREF] = nil
-  prefs[RETAINED_SENSITIVITY_PREF] = nil
-  prefs[RETAINED_COLOR_PREF] = nil
-  prefs[RETAINED_SHOW_FOCUS_POINTS_PREF] = nil
-  prefs[RETAINED_OPACITY_PREF] = nil
-end
-
--- Discard remembered values as soon as retention is switched off, so turning
--- it back on later cannot resurrect values from an earlier retained session.
-local retentionPrefs = LrPrefs.prefsForPlugin(nil)
-local retentionObserverOwner = {}
-retentionPrefs:addObserver("focusMaskRetainDialogChanges", retentionObserverOwner,
-  function(_, prefs, _, enabled)
-    if not enabled then clearRetainedSettings(prefs) end
-  end)
 
 local function configuredDialogDefaults(prefs)
   FocusPointPrefs.InitializePrefs(prefs)
@@ -158,42 +147,93 @@ local function initialDialogSettings(prefs, configuredDefaults)
           % MASK_OPACITY_STEP_PERCENT == 0 then
       settings.opacity = retainedOpacity
     end
-  else
-    -- Turning retention off discards values retained by an earlier session.
-    clearRetainedSettings(prefs)
   end
 
   return settings
 end
 
-local function retainDialogSettings(prefs, properties)
-  if not prefs.focusMaskRetainDialogChanges then
-    clearRetainedSettings(prefs)
-    return
+-- Publish all five scalar values together, without yielding or rewriting
+-- unchanged preferences on each slider step. No session table escapes.
+local function retainDialogSettings(prefs, settings)
+  if not prefs.focusMaskRetainDialogChanges then return end
+  local function store(key, value)
+    if prefs[key] ~= value then prefs[key] = value end
   end
+  store(RETAINED_QUALITY_PREF, settings.quality)
+  store(RETAINED_SENSITIVITY_PREF, settings.sensitivity)
+  store(RETAINED_COLOR_PREF, string.lower(settings.color))
+  store(RETAINED_SHOW_FOCUS_POINTS_PREF, settings.showFocusPoints)
+  store(RETAINED_OPACITY_PREF, opacityPercentFromStep(settings.opacityStep))
+end
 
-  local qualityValue = qualityPreferenceFromIdentifier(properties.quality)
-  local sensitivity = tonumber(properties.sensitivity)
-  local colorValue = colorFromPreference(properties.color)
-  if qualityValue then prefs[RETAINED_QUALITY_PREF] = properties.quality end
-  if sensitivity and sensitivity >= LAP_SENSITIVITY_MIN
-      and sensitivity <= LAP_SENSITIVITY_MAX
-      and sensitivity == math.floor(sensitivity) then
-    prefs[RETAINED_SENSITIVITY_PREF] = sensitivity
+local function createSession(photo)
+  return {
+    id = LrUUID.generateUUID(), photo = photo,
+    tempPath = LrPathUtils.getStandardFilePath("temp"),
+    resources = {}, activeWorkers = 0, closing = false,
+    derivedImages = {}, analysisMaps = {}, masks = {}, composites = {},
+    markerCompositeCache = {}, markerJobs = {},
+    markerGeometryPrepared = false, markerGeometryReady = false,
+    markerGeometryAvailable = false,
+  }
+end
+
+-- M3.1: flush each checkpoint because a host exit bypasses normal log cleanup.
+-- Enabled only for interactive updates in DEBUG/FULL sessions.
+local function traceUpdate(session, event)
+  if not session.traceUpdates then return end
+  Log.logDebug("FocusMask", string.format("M3.1 %s workers=%d %s",
+    session.id, session.activeWorkers, event))
+  Log.flush()
+end
+
+local function requestClose(session)
+  -- Also invalidates both debounce timers, which check closing before UI access.
+  session.closing = true
+  session.onProcess = nil
+  traceUpdate(session, "closing")
+  session.traceUpdates = false
+end
+
+-- Reserve ownership before posting so close cannot race a queued worker.
+-- The floating window owns the context until blockTask returns.
+local function runWorker(session, work, runInline)
+  if session.closing then return end
+  session.activeWorkers = session.activeWorkers + 1
+  local function execute()
+    local ok, err = LrTasks.pcall(function()
+      if not session.closing then work() end
+    end)
+    session.activeWorkers = session.activeWorkers - 1
+    if not ok then error(err) end
   end
-  if colorValue then prefs[RETAINED_COLOR_PREF] = string.lower(colorValue) end
-  prefs[RETAINED_SHOW_FOCUS_POINTS_PREF] = properties.showFocusPoints == true
-  local opacityStep = tonumber(properties.opacityStep)
-  if opacityStep and opacityStep >= 0 and opacityStep <= 18
-      and opacityStep == math.floor(opacityStep) then
-    prefs[RETAINED_OPACITY_PREF] = opacityPercentFromStep(opacityStep)
+  if runInline then return execute() end
+  -- Observers can post work outside a yieldable Lightroom task.
+  local protect = LrTasks.canYield() and LrTasks.pcall or pcall
+  local posted, err = protect(LrTasks.startAsyncTask, execute)
+  if not posted then
+    session.activeWorkers = session.activeWorkers - 1
+    error(err)
   end
 end
 
-local function readJpegDimensionsWithExifTool(fileName)
-  local tempPath = LrPathUtils.getStandardFilePath("temp")
+local function addSessionResource(session, fileName)
+  session.resources[#session.resources + 1] = fileName
+end
+
+local function removeSessionResource(session, fileName)
+  for index = #session.resources, 1, -1 do
+    if session.resources[index] == fileName then
+      table.remove(session.resources, index)
+    end
+  end
+end
+
+local function readJpegDimensionsWithExifTool(fileName, session)
+  local tempPath = session and session.tempPath or LrPathUtils.getStandardFilePath("temp")
   local outputFileName = LrPathUtils.child(tempPath,
     "focusmask-dimensions-" .. LrUUID.generateUUID() .. ".txt")
+  if session then addSessionResource(session, outputFileName) end
   local exifTool = LrPathUtils.child(_PLUGIN.path, "bin")
   if WIN_ENV then
     exifTool = LrPathUtils.child(exifTool, "exiftool.exe")
@@ -216,6 +256,7 @@ local function readJpegDimensionsWithExifTool(fileName)
   end
 
   local ok, width, height = LrTasks.pcall(function()
+    if session and session.closing then return end
     local resultCode = LrTasks.execute(command)
     if resultCode ~= 0 then
       error("ExifTool could not read JPEG dimensions (exit code " ..
@@ -239,23 +280,24 @@ local function readJpegDimensionsWithExifTool(fileName)
   if not deleted then
     error("Unable to remove temporary dimension output: " .. tostring(deleteError))
   end
+  if session then removeSessionResource(session, outputFileName) end
   if not ok then error(width) end
   return width, height
 end
 
 --[[----------------------------------------------------------------------------
   private number width, number height
-  readJpegDimensions(string fileName)
+  readJpegDimensions(string fileName, table session)
 
   Read the JPEG frame dimensions from its Start Of Frame segment without
   loading the full-resolution image into memory.
 ------------------------------------------------------------------------------]]
-local function readJpegDimensions(fileName)
+local function readJpegDimensions(fileName, session)
   local file, openError = io.open(fileName, "rb")
   if not file then
     -- Lua 5.1's io.open may not accept UTF-8 paths on Windows. The plugin's
-    -- bundled ExifTool is the path-safe fallback already used by ExifUtils.
-    return readJpegDimensionsWithExifTool(fileName)
+    -- bundled ExifTool is the path-safe fallback for JPEG dimensions.
+    return readJpegDimensionsWithExifTool(fileName, session)
   end
 
   local function readByte()
@@ -349,14 +391,14 @@ end
 
 --[[----------------------------------------------------------------------------
   public string fileName, number width, number height, string errorText
-  exportPhoto(table photo)
+  exportPhoto(table photo, optional table session)
 
   Export one photo as an unresized JPEG with explicit output sharpening.
-  Returns fileName, width, height on success. The caller must pass fileName to
-  cleanup() once it has finished using the image. On failure, returns nil,
-  nil, nil, errorText and removes any partial export.
+  Returns fileName, width, height on success. The session owns the JPEG.
+  Standalone callers without a session must call cleanup() after use.
+  On failure, returns nil, nil, nil, errorText and removes any partial export.
 ------------------------------------------------------------------------------]]
-function FocusMask.exportPhoto(photo)
+function FocusMask.exportPhoto(photo, session)
   if not photo then
     return nil, nil, nil, "A Lightroom photo object is required"
   end
@@ -365,6 +407,7 @@ function FocusMask.exportPhoto(photo)
   local function removePartialExport()
     if exportFileName then
       local cleaned, cleanupError = FocusMask.cleanup(exportFileName)
+      if cleaned and session then removeSessionResource(session, exportFileName) end
       if not cleaned then
         return " Temporary file cleanup failed: " .. tostring(cleanupError)
       end
@@ -378,10 +421,12 @@ function FocusMask.exportPhoto(photo)
       error("Unable to get the source photo path")
     end
 
-    local tempPath = LrPathUtils.getStandardFilePath("temp")
+    local tempPath = session and session.tempPath or LrPathUtils.getStandardFilePath("temp")
     local uniqueSuffix = LrUUID.generateUUID()
     local outputName = "focusmask-" .. uniqueSuffix .. ".jpg"
     exportFileName = LrPathUtils.child(tempPath, outputName)
+    -- Claim the path before Lightroom can create a partial or late export.
+    if session then addSessionResource(session, exportFileName) end
 
     local exportSettings = {
       LR_collisionHandling            = "overwrite",
@@ -404,13 +449,15 @@ function FocusMask.exportPhoto(photo)
       photosToExport = { photo },
       exportSettings = exportSettings,
     })
+    if session and session.closing then return end
     exportSession:doExportOnCurrentTask()
+    if session and session.closing then return end
 
     if not LrFileUtils.exists(exportFileName) then
       error("Lightroom export did not create the expected JPEG: " .. exportFileName)
     end
 
-    local imageWidth, imageHeight = readJpegDimensions(exportFileName)
+    local imageWidth, imageHeight = readJpegDimensions(exportFileName, session)
     return imageWidth, imageHeight
   end)
 
@@ -422,9 +469,11 @@ function FocusMask.exportPhoto(photo)
   return exportFileName, width, height
 end
 
+local CONTROL_BAR_PADDING_Y = 12
+
 local function calculateImageArea(sourceWidth, sourceHeight)
   -- Use the display hosting Lightroom, not the physical primary display by
-  -- assumption. SDK 5 has no modal maximize or client-area query, so reserve
+  -- assumption. SDK 5 has no maximize or client-area query, so reserve
   -- the native frame/title and compact footer when sizing the image view.
   local displays = LrSystemInfo.displayInfo()
   local display
@@ -461,16 +510,20 @@ local function calculateImageArea(sourceWidth, sourceHeight)
 
   local maxDialogWidth = math.floor(screenWidth * 0.95)
   local maxDialogHeight = math.floor(screenHeight * 0.95)
-  -- The viewport fills the modal after native framing and its footer.
+  -- The padded row replaces the previous 6 px image-to-footer gap. Use
+  -- the existing display headroom first so normal image sizes stay intact.
+  local extraFooterHeight = 2 * CONTROL_BAR_PADDING_Y - 6
+  local heightBudget = math.min(maxDialogHeight, math.floor(screenHeight) - extraFooterHeight)
+  -- The viewport fills the window after native framing and its footer.
   local horizontalChrome = 32
   local verticalChrome = 88
   local maxImageWidth = maxDialogWidth - horizontalChrome
-  if maxImageWidth < 1 or maxDialogHeight - verticalChrome < 1 then
+  if maxImageWidth < 1 or heightBudget - verticalChrome < 1 then
     error("The available display is too small for the Focus Mask dialog")
   end
 
   local function fitImage(chromeHeight)
-    local maxImageHeight = maxDialogHeight - chromeHeight
+    local maxImageHeight = heightBudget - chromeHeight
     local imageScale = math.min(
       maxImageWidth / sourceWidth,
       maxImageHeight / sourceHeight,
@@ -481,16 +534,16 @@ local function calculateImageArea(sourceWidth, sourceHeight)
 
   local imageWidth, imageHeight = fitImage(verticalChrome)
   if imageWidth < 1000 then
-    -- Narrow portrait and smaller displays use a second compact footer line.
+    -- Preserve the accepted narrow-image height and processing resolutions.
     verticalChrome = 120
     imageWidth, imageHeight = fitImage(verticalChrome)
   end
-  -- Keep enough width for the two compact control rows and the native Close
-  -- action on very narrow portrait windows or small source images.
-  local minimumDialogWidthForControls = 620
+  -- Keep the existing viewport floor for image fitting and overlays. The SDK
+  -- sizes the window independently to fit the native control bar below it.
+  local minimumViewportWithFrame = 620
   local dialogTargetWidth = math.min(maxDialogWidth,
-    math.max(imageWidth + horizontalChrome, minimumDialogWidthForControls))
-  local dialogTargetHeight = imageHeight + verticalChrome
+    math.max(imageWidth + horizontalChrome, minimumViewportWithFrame))
+  local dialogTargetHeight = imageHeight + verticalChrome + extraFooterHeight
   local viewportWidth = dialogTargetWidth - horizontalChrome
   Log.logInfo("FocusMask", string.format(
     "Dialog sizing display=%dx%d limit95=%dx%d target=%dx%d viewport=%dx%d source=%dx%d source_aspect=%.4f target_aspect=%.4f",
@@ -525,19 +578,12 @@ local function qualityDimensions(session, quality)
          math.max(1, math.floor(session.sourceHeight * normalScale))
 end
 
-local function addSessionResource(session, fileName)
-  session.resources[#session.resources + 1] = fileName
-end
-
-local function removeSessionResource(session, fileName)
-  for index = #session.resources, 1, -1 do
-    if session.resources[index] == fileName then
-      table.remove(session.resources, index)
-    end
-  end
-end
-
+-- Only the owner drains workers. A worker can request closure but never waits
+-- for itself. Failed deletions stay in the inventory for a subsequent retry.
 local function cleanupSession(session)
+  requestClose(session)
+  while session.activeWorkers > 0 or session.cleaning do LrTasks.sleep(0.05) end
+  session.cleaning = true
   local errors = {}
   for index = #session.resources, 1, -1 do
     local fileName = session.resources[index]
@@ -552,6 +598,7 @@ local function cleanupSession(session)
       table.remove(session.resources, index)
     end
   end
+  session.cleaning = false
   return #errors == 0, table.concat(errors, "\n")
 end
 
@@ -603,7 +650,15 @@ local function runOpenCvProcessor(session, arguments, expectedOutput, operation)
       shellQuote(stdoutPath), shellQuote(stderrPath))
   end
 
+  if session.closing then error("Focus Mask session closed") end
+  -- Only cache misses reach the external operation. Marker jobs have
+  -- their own identity, since they can overlap an image update.
+  if session.onProcess and arguments[1] ~= "render-markers" then
+    session.onProcess(PROCESS_CAPTION[arguments[1]])
+  end
+  traceUpdate(session, "execute begin " .. arguments[1])
   local executeOk, resultCode = LrTasks.pcall(LrTasks.execute, command)
+  traceUpdate(session, "execute returned " .. arguments[1] .. " result=" .. tostring(resultCode))
   local errorOutput = LrFileUtils.readFile(stderrPath)
   local standardOutput = LrFileUtils.readFile(stdoutPath)
   local stderrCleaned, stderrError = FocusMask.cleanup(stderrPath)
@@ -645,12 +700,6 @@ local function runOpenCvResize(session, outputPath, width, height)
     { "resize", session.sourcePath, outputPath, width, height },
     outputPath, "resize")
 end
-
-local RENDERER_FUNCTION_FIELDS = {
-  "funcModelSupported", "funcMakerNotesFound", "funcManualFocusUsed",
-  "funcGetAfPoints", "funcGetImageInfo", "funcGetShootingInfo",
-  "funcGetFocusInfo",
-}
 
 local JSON_ARRAY_FIELDS = { markers = true, primitives = true }
 
@@ -708,41 +757,16 @@ local function encodeJson(value, fieldName)
   return "{" .. table.concat(parts, ",") .. "}"
 end
 
-local function prepareMarkerGeometry(session, photo)
-  while session.markerGeometryLoading do LrTasks.sleep(0.05) end
+local function prepareMarkerGeometry(session)
+  if session.closing then return end
   if session.markerGeometry then return session.markerGeometry end
-  session.markerGeometryLoading = true
-
-  -- The renderer factory stores its camera selection in module-level state.
-  -- Save and restore that state so Focus Mask does not leave a different
-  -- delegate selected for the parent Focus-Points dialog.
-  local previousMake = DefaultDelegates.cameraMake
-  local previousModel = DefaultDelegates.cameraModel
-  local previousFunctions = {}
-  for _, field in ipairs(RENDERER_FUNCTION_FIELDS) do
-    previousFunctions[field] = DefaultPointRenderer[field]
+  if session.markerSourceChanged then
+    error("Cannot verify image alignment. Reopen Focus Mask to refresh focus points.", 0)
   end
-
-  local callOk, geometry, geometryError = LrTasks.pcall(function()
-    local metadata = ExifUtils.readMetadataAsTable(photo)
-    if type(metadata) ~= "table" then
-      error("AF metadata could not be read from the catalog photo")
-    end
-    PointsRendererFactory.createRenderer(photo)
-    return DefaultPointRenderer.getPreparedMarkerGeometry(photo,
-      session.displayWidth, session.displayHeight, metadata)
-  end)
-
-  DefaultDelegates.cameraMake = previousMake
-  DefaultDelegates.cameraModel = previousModel
-  for _, field in ipairs(RENDERER_FUNCTION_FIELDS) do
-    DefaultPointRenderer[field] = previousFunctions[field]
-  end
-  session.markerGeometryLoading = false
-
-  if not callOk then error(tostring(geometry)) end
-  if not geometry then error(tostring(geometryError or
-    "AF marker geometry could not be prepared")) end
+  local geometry, geometryError = DefaultPointRenderer.getPreparedMarkerGeometry(
+    session.markerInputs, session.displayWidth, session.displayHeight)
+  if session.closing then return end
+  if not geometry then error(geometryError or "AF marker geometry could not be prepared") end
 
   session.markerGeometry = geometry
   session.markerGeometryPrepared = true
@@ -950,7 +974,7 @@ local function generateMask(session, quality, method, responsePath,
   end
   session.masks[key] = maskPath
   local metrics = processorMetrics(output)
-  Log.logInfo(string.format(
+  Log.logInfo("FocusMask", string.format(
     "Mask method=%s quality=%s dimensions=%dx%d sensitivity=%d response_p995=%s noise_floor=%s peak=%s threshold=%s coverage=%s response_load=%ss mask_generation=%ss png_output=%ss",
     method, quality, width, height, sensitivity, metrics.response_p995 or "n/a",
     metrics.noise_floor or "n/a", metrics.peak or "n/a",
@@ -1002,7 +1026,7 @@ local function generateComposite(session, quality, method, imagePath, alphaPath,
   end
   session.composites[key] = compositePaths
   local metrics = processorMetrics(output)
-  Log.logInfo(string.format(
+  Log.logInfo("FocusMask", string.format(
     "Composite variants method=%s quality=%s dimensions=%dx%d sensitivity=%d opacity=%d%% colors=%d image_load=%ss compositing=%ss png_output_total=%ss",
     method, quality, width, height, sensitivity,
     opacityPercent,
@@ -1012,15 +1036,98 @@ local function generateComposite(session, quality, method, imagePath, alphaPath,
   return compositePaths
 end
 
-local function getQualityMask(session, quality, method, sensitivity, opacityPercent)
+local function getQualityMask(session, quality, method, sensitivity, opacityPercent, stage)
+  if session.closing then return end
   local imagePath, width, height = getQualityImage(session, quality)
+  if session.closing then return end
+  if stage and not stage(PROCESS_CAPTION["analyze"]) then return end
   local responsePath = analyzeQuality(session, quality, method,
     imagePath, width, height)
+  if session.closing then return end
+  if stage and not stage(PROCESS_CAPTION["render"]) then return end
   local maskPath = generateMask(session, quality, method, responsePath,
     width, height, sensitivity)
+  if session.closing then return end
+  if stage and not stage(PROCESS_CAPTION["composite"]) then return end
   local compositePaths = generateComposite(session, quality, method,
     imagePath, maskPath, width, height, sensitivity, opacityPercent)
   return imagePath, width, height, maskPath, compositePaths
+end
+
+-- Metadata checks must never prevent mask analysis. If the photograph
+-- changed around export, keep the JPEG but withhold potentially stale AF.
+local function checkMarkerSource(session, width, height)
+  if not session.markerInputs or session.markerSourceChanged then return end
+  local ok, matches = LrTasks.pcall(DefaultPointRenderer.markerSourceMatches,
+    session.photo, session.markerInputs, width, height)
+  session.markerSourceChanged = not ok or not matches
+end
+
+-- Formatted dimensions and the viewer rectangle already include Lightroom's
+-- orientation. M2's normalized camera axes must not be rotated a second time.
+local function metadata(photo, key)
+  local ok, value = LrTasks.pcall(function() return photo:getFormattedMetadata(key) end)
+  if ok and type(value) == "string" and value ~= "" then return value end
+end
+
+local function predictViewport(session, viewerWidth, viewerHeight)
+  local function dimensions(key)
+    local w, h = (metadata(session.photo, key) or ""):match("(%d+)%s*x%s*(%d+)")
+    if w and tonumber(w) > 0 and tonumber(h) > 0 then return tonumber(w), tonumber(h) end
+  end
+  local w, h = dimensions("croppedDimensions")
+  local source = "croppedDimensions"
+  if not w then
+    local ow, oh = dimensions("dimensions")
+    if viewerWidth and viewerHeight and viewerWidth > 0 and viewerHeight > 0 then
+      -- Use the viewer aspect, without limiting quality to the viewer resolution.
+      local scale = ow and math.min(ow / viewerWidth, oh / viewerHeight)
+        or 10000 / math.max(viewerWidth, viewerHeight)
+      w, h = math.max(1, math.floor(viewerWidth * scale + 0.5)),
+             math.max(1, math.floor(viewerHeight * scale + 0.5))
+      source = "viewer fallback"
+    elseif ow then
+      w, h, source = ow, oh, "original dimensions fallback"
+    else
+      w, h, source = 6000, 4000, "3:2 fallback"
+    end
+  end
+  session.predictedAspect = w / h
+  session.imageAreaWidth, session.imageAreaHeight = calculateImageArea(w, h)
+  -- The fixed picture is centered inside the control-width minimum. Keep
+  -- the original bounds for projection to avoid rounding the fit twice.
+  session.pictureWidth, session.pictureHeight = fitWithin(
+    w, h, session.imageAreaWidth, session.imageAreaHeight)
+  Log.logInfo("FocusMask", string.format(
+    "%s predicted=%dx%d aspect=%.5f (%s) viewport=%dx%d", session.id,
+    w, h, session.predictedAspect, source, session.imageAreaWidth, session.imageAreaHeight))
+end
+
+local function initializeSource(session)
+  checkMarkerSource(session)
+  if session.closing then return end
+  local path, width, height, exportError = FocusMask.exportPhoto(session.photo, session)
+  if session.closing then return end
+  if not path then error(exportError or "Unable to export the photograph") end
+  if not width or not height or width < 1 or height < 1 then
+    error("Invalid exported JPEG dimensions")
+  end
+  checkMarkerSource(session, width, height)
+  if session.closing then return end
+  session.sourcePath = path
+  session.sourceExportId = LrPathUtils.removeExtension(LrPathUtils.leafName(path))
+  session.sourceWidth, session.sourceHeight = width, height
+  local difference = math.abs(width / height / session.predictedAspect - 1)
+  local fitWidth, fitHeight = session.imageAreaWidth, session.imageAreaHeight
+  if difference >= 1e-9 then
+    fitWidth, fitHeight = session.pictureWidth, session.pictureHeight
+  end
+  session.displayWidth, session.displayHeight = fitWithin(width, height, fitWidth, fitHeight)
+  Log.logInfo("FocusMask", string.format(
+    "%s JPEG=%dx%d aspect=%.5f displayed=%dx%d%s", session.id, width, height,
+    width / height, session.displayWidth, session.displayHeight,
+    difference > 0.005 and " (aspect prediction differs by more than 0.5%)" or ""))
+  session.normalWidth, session.normalHeight = qualityDimensions(session, "Normal")
 end
 
 local function formatDimensions(width, height)
@@ -1029,28 +1136,14 @@ end
 
 --[[----------------------------------------------------------------------------
   public boolean success, string errorText
-  showDialog(table photo)
+  showDialog(table photo, table markerInputs, number viewerWidth, number viewerHeight)
 
   Export one full-resolution source, show Standard/High/Max views derived from
-  that source, and clean every session file after the modal closes.
+  that source, and clean every session file after the floating window closes.
 ------------------------------------------------------------------------------]]
-function FocusMask.showDialog(photo)
+function FocusMask.showDialog(photo, markerInputs, viewerWidth, viewerHeight)
   if not photo then
     return false, "A Lightroom photo object is required"
-  end
-
-  local initOk, initError = LrTasks.pcall(PlatformUtils.initialize)
-  if not initOk then
-    local reason = "Unable to determine platform compatibility."
-    Log.logWarn("FocusMask", reason .. " " .. tostring(initError))
-    LrDialogs.message("Focus Mask", reason)
-    return false, reason
-  end
-  local available, unavailableReason = PlatformUtils.getFocusMaskAvailability()
-  if not available then
-    Log.logInfo("FocusMask", "Focus Mask unavailable: " .. tostring(unavailableReason))
-    LrDialogs.message("Focus Mask", unavailableReason)
-    return false, unavailableReason
   end
 
   local session
@@ -1058,51 +1151,15 @@ function FocusMask.showDialog(photo)
     local pluginPrefs = LrPrefs.prefsForPlugin(nil)
     local configuredDefaults = configuredDialogDefaults(pluginPrefs)
     local dialogSettings = initialDialogSettings(pluginPrefs, configuredDefaults)
-    local sourcePath, sourceWidth, sourceHeight, exportError =
-      FocusMask.exportPhoto(photo)
-    if not sourcePath then
-      error(exportError or "Unable to export the photograph")
-    end
-
-    session = { resources = { sourcePath }, activeWorkers = 0, closing = false }
-    session.id = LrUUID.generateUUID()
-    session.tempPath = LrPathUtils.getStandardFilePath("temp")
-    session.sourcePath = sourcePath
-    session.photo = photo
-    session.sourceExportId = LrPathUtils.removeExtension(LrPathUtils.leafName(sourcePath))
-    session.sourceWidth = sourceWidth
-    session.sourceHeight = sourceHeight
-    session.imageAreaWidth, session.imageAreaHeight = calculateImageArea(
-      sourceWidth, sourceHeight)
-    session.derivedImages = {}
-    session.analysisMaps = {}
-    session.masks = {}
-    session.composites = {}
-    session.markerCompositeCache = {}
-    session.markerJobs = {}
-    session.markerGeometryPrepared = false
-    session.markerGeometryReady = false
-    session.markerGeometryAvailable = false
-    session.displayWidth, session.displayHeight = fitWithin(
-      sourceWidth, sourceHeight, session.imageAreaWidth, session.imageAreaHeight)
-    session.normalWidth, session.normalHeight = qualityDimensions(session, "Normal")
-
-    local initialQuality = dialogSettings.quality
-    local initialPath, initialWidth, initialHeight
-    local initialStatus = ""
-    local initialOk, firstPath, firstWidth, firstHeight = LrTasks.pcall(
-      getQualityImage, session, initialQuality)
-    if initialOk then
-      initialPath, initialWidth, initialHeight =
-        firstPath, firstWidth, firstHeight
-    else
-      initialQuality = "Max"
-      initialPath, initialWidth, initialHeight =
-        session.sourcePath, sourceWidth, sourceHeight
-      initialStatus = "Standard could not be generated: " .. tostring(firstPath)
-    end
-
     LrFunctionContext.callWithContext("FocusMask", function(context)
+      session = createSession(photo)
+      session.markerInputs = markerInputs
+      context:addCleanupHandler(function() requestClose(session) end)
+      local initialQuality = dialogSettings.quality
+      predictViewport(session, viewerWidth, viewerHeight)
+      local name = metadata(photo, "fileName") or "Photograph"
+      local copy = metadata(photo, "copyName")
+      local title = "Focus Mask — " .. name .. (copy and (" (" .. copy .. ")") or "")
       local properties = LrBinding.makePropertyTable(context)
       properties.quality = initialQuality
       properties.qualityEnabled = false
@@ -1120,29 +1177,113 @@ function FocusMask.showDialog(photo)
       properties.resetEnabled = false
       properties.showFocusPointsTooltip =
         "No usable AF information is available for this photo."
-      -- Keep valid paths until the first mask and composite have been built.
-      properties.maskPath = initialPath
-      properties.compositePath = initialPath
-      properties.compositePaths = nil
+      properties.ready = false
       properties.busy = true
-      properties.imagePath = initialPath
-      properties.displayPath = initialPath
-      properties.dimensionsText = formatDimensions(initialWidth, initialHeight)
-      properties.selectionInfoText = "Laplacian | " .. properties.dimensionsText
-      properties.statusText = initialStatus ~= "" and initialStatus or
-        "Analyzing Laplacian and generating mask..."
+      properties.loading = true
+      properties.progressVisible = true
+      properties.noticeVisible = false
+      properties.noticeText = ""
+      properties.caption = PROCESS_CAPTION.export
+      properties.statusText = ""
 
       local displayedQuality = initialQuality
       local displayedMethod = properties.method
       local displayedSensitivity = properties.sensitivity
       local displayedOpacity = dialogSettings.opacity
-      local displayedWidth = initialWidth
-      local displayedHeight = initialHeight
+      local displayedWidth, displayedHeight
       local changing = false
       local resetting = false
       local sensitivityChangeToken = 0
+      local opacityChangeToken = 0
+
+      -- The controls can roll back after a failed operation. Track their
+      -- actual values separately from this window's last valid user choices.
+      local observed, intended = {}, {}
+      local function captureControls()
+        for _, key in ipairs { "quality", "sensitivity", "color", "opacityStep", "showFocusPoints" } do
+          observed[key] = properties[key]
+          intended[key] = properties[key]
+        end
+      end
+      captureControls()
+
+      local function restoreControl(key, value)
+        observed[key] = value
+        properties[key] = value
+      end
+
+      local function acceptAdjustment(key, value)
+        if observed[key] == value then return end
+        observed[key] = value
+        intended[key] = value
+        retainDialogSettings(pluginPrefs, intended)
+      end
 
       session.markerStatusText = ""
+
+      local function trace(event)
+        traceUpdate(session, event)
+      end
+
+      -- The serialized image pipeline takes priority over an outstanding
+      -- AF job for the old base image. Timers never own files or UI state.
+      local imageJob, markerJob
+      local waitingSensitivity, waitingOpacity
+      local pendingNotice
+      local function finishProgress()
+        if properties.progressVisible then properties.progressVisible = false end
+        if pendingNotice then
+          properties.noticeVisible = true
+          pendingNotice = nil
+        end
+      end
+
+      local function syncProgress()
+        if session.closing or properties.loading then return end
+        -- Once the next request has debounced, keep an existing overlay
+        -- steady but ignore late timers and stages from the outgoing work.
+        if waitingSensitivity == sensitivityChangeToken or
+            waitingOpacity == opacityChangeToken then return end
+        local job = imageJob or markerJob
+        if not job then
+          finishProgress()
+          return
+        end
+        if job.caption and (properties.progressVisible or job.elapsed) then
+          if properties.noticeVisible then properties.noticeVisible = false end
+          if properties.caption ~= job.caption then properties.caption = job.caption end
+          if not properties.progressVisible then properties.progressVisible = true end
+        end
+      end
+
+      local function beginStage(job, caption)
+        if not job or session.closing then return end
+        job.caption = caption
+        if not job.started then
+          job.started = true
+          LrTasks.startAsyncTask(function()
+            LrTasks.sleep(PROGRESS_DELAY)
+            if session.closing then return end
+            job.elapsed = true
+            if (imageJob or markerJob) == job then syncProgress() end
+          end)
+        end
+        if (imageJob or markerJob) == job then syncProgress() end
+      end
+
+      local function notice(message)
+        if session.closing then return end
+        properties.statusText = message
+        properties.noticeText = message
+        pendingNotice = properties.progressVisible
+        if not pendingNotice then properties.noticeVisible = true end
+      end
+
+      local function display(path)
+        trace("displayPath write")
+        properties.displayPath = path
+        trace("displayPath written")
+      end
 
       local function getBaseImagePath()
         if properties.showMask and properties.compositePaths then
@@ -1152,35 +1293,47 @@ function FocusMask.showDialog(photo)
         return properties.imagePath
       end
 
-      local function refreshDisplayedImage()
+      local alignmentReported = false
+      local function displayMarked(path)
+        display(path)
+        if session.markerAlignmentWarning and not alignmentReported then
+          alignmentReported = true
+          notice(session.markerStatusText)
+        end
+      end
+
+      local function refreshDisplayedImage(initializeMarkers, continuation)
+        if session.closing then return end
         local baseImagePath = getBaseImagePath()
         if not baseImagePath then return end
 
-        if not properties.showFocusPoints then
-          properties.displayPath = baseImagePath
+        local draw = properties.showFocusPoints and session.markerGeometryReady
+          and session.markerGeometryAvailable
+        local cachedPath = draw and session.markerCompositeCache[baseImagePath]
+        if not draw or (cachedPath and LrFileUtils.exists(cachedPath)) then
+          markerJob = nil
+          if cachedPath then displayMarked(cachedPath) else display(baseImagePath) end
+          syncProgress()
           return
         end
 
-        if not session.markerGeometryReady or not session.markerGeometryAvailable then
-          properties.displayPath = baseImagePath
+        -- Leave the current photograph on screen until the marked copy exists.
+        local pending = session.markerJobs[baseImagePath]
+        if pending then
+          markerJob = pending
+          syncProgress()
           return
         end
 
-        local cachedPath = session.markerCompositeCache[baseImagePath]
-        if cachedPath and LrFileUtils.exists(cachedPath) then
-          properties.displayPath = cachedPath
-          return
-        end
-
-        -- Show the current unmarked image while metadata or marker rendering
-        -- runs. The previous quality's composite is never left on screen.
-        properties.displayPath = baseImagePath
-        if session.markerJobs[baseImagePath] then return end
-
-        session.markerJobs[baseImagePath] = true
-        session.activeWorkers = session.activeWorkers + 1
+        -- Drawing requested markers completes the same timed image update.
+        local job = continuation or {}
+        session.markerJobs[baseImagePath] = job
+        markerJob = job
         local jobWidth, jobHeight = displayedWidth, displayedHeight
-        LrTasks.startAsyncTask(function()
+        runWorker(session, function()
+          if not initializeMarkers and not session.closing then
+            beginStage(job, PROCESS_CAPTION["render-markers"])
+          end
           local workerOk, compositePath, overlayPath = LrTasks.pcall(
             renderMarkerComposite, session, baseImagePath, jobWidth, jobHeight)
           session.markerJobs[baseImagePath] = nil
@@ -1191,70 +1344,75 @@ function FocusMask.showDialog(photo)
                 session.markerCompositeCache[baseImagePath] = compositePath
                 session.markerOverlayCache = session.markerOverlayCache or {}
                 session.markerOverlayCache[baseImagePath] = overlayPath
-                if properties.showFocusPoints
-                    and getBaseImagePath() == baseImagePath then
-                  properties.displayPath = compositePath
-                end
-                session.markerStatusText = session.markerAlignmentWarning
-                  and "Focus points may not align with Upright/perspective transforms."
-                  or ""
-                properties.statusText = session.markerStatusText
-              else
-                if properties.showFocusPoints
-                    and getBaseImagePath() == baseImagePath then
-                  properties.showFocusPoints = false
-                  properties.displayPath = baseImagePath
-                  properties.statusText = tostring(compositePath)
+              end
+              if markerJob == job and properties.showFocusPoints
+                  and getBaseImagePath() == baseImagePath then
+                if workerOk then
+                  displayMarked(compositePath)
+                else
+                  restoreControl("showFocusPoints", false)
+                  display(baseImagePath)
+                  notice(tostring(compositePath))
                   Log.logWarn("FocusMask", properties.statusText)
                 end
               end
             end
           end)
+          if markerJob == job then
+            markerJob = nil
+            syncProgress()
+          end
           if not updateOk then
+            if initializeMarkers then error(updateError) end
             Log.logError("FocusMask", "Unable to refresh AF marker display: " ..
               tostring(updateError))
           end
-          session.activeWorkers = session.activeWorkers - 1
-        end)
+        end, initializeMarkers)
       end
 
       local function updateEnabled(enabled)
+        trace("controls enabled=" .. tostring(enabled) .. " begin")
         properties.qualityEnabled = enabled
         properties.methodEnabled = enabled
         properties.colorEnabled = enabled
-        properties.opacityEnabled = enabled
-        properties.sensitivityEnabled = enabled
+        trace("slider states unchanged")
         properties.resetEnabled = enabled
         properties.busy = not enabled
+        trace("controls complete")
       end
 
       local function startUpdate(requestedQuality, requestedMethod, requestedSensitivity)
         if session.closing then return end
         if changing then
-          properties.quality = displayedQuality
+          restoreControl("quality", displayedQuality)
           properties.method = displayedMethod
-          properties.sensitivity = displayedSensitivity
+          restoreControl("sensitivity", displayedSensitivity)
           return
         end
         if requestedQuality == displayedQuality and requestedMethod == displayedMethod
             and requestedSensitivity == displayedSensitivity then return end
 
+        -- Sliders remain live. Record exactly what this worker will render.
+        local requestedOpacity = opacityPercentFromStep(properties.opacityStep)
+        local sensitivityToken, opacityToken = sensitivityChangeToken, opacityChangeToken
         changing = true
         updateEnabled(false)
-        properties.statusText = "Analyzing " .. requestedMethod .. "..."
-        session.activeWorkers = session.activeWorkers + 1
-        LrTasks.startAsyncTask(function()
+        imageJob = {}
+        properties.noticeVisible = false
+        runWorker(session, function()
+          trace("quality/sensitivity worker entered")
           local workerOk, resultPath, resultWidth, resultHeight, resultMask,
               resultComposites =
             LrTasks.pcall(getQualityMask, session, requestedQuality, requestedMethod,
-              requestedSensitivity, opacityPercentFromStep(properties.opacityStep))
+              requestedSensitivity, requestedOpacity)
+          trace("quality/sensitivity result ok=" .. tostring(workerOk))
           local updateOk, updateError = LrTasks.pcall(function()
             if not session.closing then
               if workerOk then
                 displayedQuality = requestedQuality
                 displayedMethod = requestedMethod
                 displayedSensitivity = requestedSensitivity
-                displayedOpacity = opacityPercentFromStep(properties.opacityStep)
+                displayedOpacity = requestedOpacity
                 properties.imagePath = resultPath
                 properties.maskPath = resultMask
                 properties.compositePaths = resultComposites
@@ -1265,14 +1423,19 @@ function FocusMask.showDialog(photo)
                 properties.selectionInfoText = requestedMethod .. " | "
                   .. properties.dimensionsText
                 properties.statusText = session.markerStatusText or ""
-                refreshDisplayedImage()
+                refreshDisplayedImage(false, imageJob)
               else
-                properties.quality = displayedQuality
+                resetting = true
+                restoreControl("quality", displayedQuality)
                 properties.method = displayedMethod
-                properties.sensitivity = displayedSensitivity
-                properties.opacityStep = opacityStepFromPercent(displayedOpacity)
-                properties.statusText = requestedMethod .. " update failed: "
-                  .. tostring(resultPath)
+                if sensitivityToken == sensitivityChangeToken then
+                  restoreControl("sensitivity", displayedSensitivity)
+                end
+                if opacityToken == opacityChangeToken then
+                  restoreControl("opacityStep", opacityStepFromPercent(displayedOpacity))
+                end
+                resetting = false
+                notice(requestedMethod .. " update failed: " .. tostring(resultPath))
                 Log.logWarn("FocusMask", properties.statusText)
               end
               updateEnabled(true)
@@ -1284,49 +1447,76 @@ function FocusMask.showDialog(photo)
           end
 
           changing = false
-          session.activeWorkers = session.activeWorkers - 1
+          imageJob = nil
+          syncProgress()
+          trace("quality/sensitivity worker finished")
         end)
+        trace("quality/sensitivity worker posted")
       end
 
       local function scheduleSensitivityUpdate()
         sensitivityChangeToken = sensitivityChangeToken + 1
         local token = sensitivityChangeToken
+        if waitingSensitivity then waitingSensitivity = nil; syncProgress() end
+        local label = "sensitivity #" .. token
+        trace(label .. " posting timer")
         LrTasks.startAsyncTask(function()
+          trace(label .. " sleep " .. SENSITIVITY_IDLE_DELAY)
           LrTasks.sleep(SENSITIVITY_IDLE_DELAY)
+          trace(label .. " awake")
+          if changing and token == sensitivityChangeToken then waitingSensitivity = token end
+          -- Like opacity, wait for the active update without losing newer input.
+          while changing and not session.closing and token == sensitivityChangeToken do
+            LrTasks.sleep(0.1)
+          end
           if session.closing or resetting or token ~= sensitivityChangeToken then
+            trace(label .. " invalidated")
             return
           end
+          waitingSensitivity = nil
           startUpdate(properties.quality, properties.method,
             properties.sensitivity)
+          syncProgress()
+          trace(label .. " timer complete")
         end)
+        trace(label .. " posted")
       end
 
-      local opacityChangeToken = 0
       local function scheduleOpacityUpdate()
         opacityChangeToken = opacityChangeToken + 1
         local token = opacityChangeToken
+        if waitingOpacity then waitingOpacity = nil; syncProgress() end
+        local label = "opacity #" .. token
+        trace(label .. " posting timer")
         LrTasks.startAsyncTask(function()
+          trace(label .. " sleep " .. OPACITY_IDLE_DELAY)
           LrTasks.sleep(OPACITY_IDLE_DELAY)
+          trace(label .. " awake")
           if session.closing or resetting or token ~= opacityChangeToken then
+            trace(label .. " invalidated")
             return
           end
+          if changing then waitingOpacity = token end
           while changing and not session.closing
               and token == opacityChangeToken do
             LrTasks.sleep(0.1)
           end
           if session.closing or resetting or token ~= opacityChangeToken then return end
           local requestedOpacity = opacityPercentFromStep(properties.opacityStep)
-          if requestedOpacity == displayedOpacity then return end
+          waitingOpacity = nil
+          if requestedOpacity == displayedOpacity then syncProgress(); return end
 
           changing = true
           updateEnabled(false)
-          properties.statusText = "Compositing Focus Mask..."
-          session.activeWorkers = session.activeWorkers + 1
-          LrTasks.startAsyncTask(function()
+          imageJob = {}
+          properties.noticeVisible = false
+          runWorker(session, function()
+            trace("opacity worker entered")
             local workerOk, compositePaths = LrTasks.pcall(generateComposite,
               session, displayedQuality, displayedMethod, properties.imagePath,
               properties.maskPath, displayedWidth, displayedHeight,
               displayedSensitivity, requestedOpacity)
+            trace("opacity result ok=" .. tostring(workerOk))
             local updateOk, updateError = LrTasks.pcall(function()
               if not session.closing then
                 if workerOk then
@@ -1334,11 +1524,12 @@ function FocusMask.showDialog(photo)
                   properties.compositePaths = compositePaths
                   properties.compositePath = compositePaths[properties.color]
                   properties.statusText = session.markerStatusText or ""
-                  refreshDisplayedImage()
+                  refreshDisplayedImage(false, imageJob)
                 else
-                  properties.opacityStep = opacityStepFromPercent(displayedOpacity)
-                  properties.statusText = "Opacity update failed: " ..
-                    tostring(compositePaths)
+                  if token == opacityChangeToken then
+                    restoreControl("opacityStep", opacityStepFromPercent(displayedOpacity))
+                  end
+                  notice("Opacity update failed: " .. tostring(compositePaths))
                   Log.logWarn("FocusMask", properties.statusText)
                 end
                 updateEnabled(true)
@@ -1350,44 +1541,59 @@ function FocusMask.showDialog(photo)
               Log.logError("FocusMask", "Unable to update mask opacity: " ..
                 tostring(updateError))
             end
-            session.activeWorkers = session.activeWorkers - 1
+            imageJob = nil
+            syncProgress()
+            trace("opacity worker finished")
           end)
+          trace(label .. " worker posted, timer complete")
         end)
+        trace(label .. " posted")
       end
 
       properties:addObserver("quality", function()
-        if resetting then return end
+        if session.closing or properties.loading or resetting then return end
+        if not changing and qualityPreferenceFromIdentifier(properties.quality) then
+          acceptAdjustment("quality", properties.quality)
+        end
+        trace("quality observer " .. tostring(properties.quality))
         sensitivityChangeToken = sensitivityChangeToken + 1
         startUpdate(properties.quality, properties.method, properties.sensitivity)
       end)
       properties:addObserver("method", function()
-        if resetting then return end
+        if session.closing or properties.loading or resetting then return end
         sensitivityChangeToken = sensitivityChangeToken + 1
         startUpdate(properties.quality, properties.method, properties.sensitivity)
       end)
       properties:addObserver("sensitivity", function()
-        if resetting then return end
+        if session.closing or properties.loading or resetting then return end
         local sensitivity = tonumber(properties.sensitivity)
+        trace("sensitivity observer " .. tostring(sensitivity))
         if not sensitivity or sensitivity < LAP_SENSITIVITY_MIN
             or sensitivity > LAP_SENSITIVITY_MAX
             or sensitivity ~= math.floor(sensitivity) then
-          properties.sensitivity = displayedSensitivity
+          restoreControl("sensitivity", displayedSensitivity)
           return
         end
+        acceptAdjustment("sensitivity", sensitivity)
         scheduleSensitivityUpdate()
       end)
       properties:addObserver("showMask", function()
-        if resetting then return end
+        if session.closing or properties.loading or resetting then return end
         properties.compositePath = properties.compositePaths
           and properties.compositePaths[properties.color] or nil
         refreshDisplayedImage()
       end)
       properties:addObserver("showFocusPoints", function()
-        if resetting then return end
+        if session.closing or properties.loading or resetting then return end
+        if type(properties.showFocusPoints) == "boolean" then
+          acceptAdjustment("showFocusPoints", properties.showFocusPoints)
+        end
         refreshDisplayedImage()
       end)
       properties:addObserver("color", function()
-        if resetting then return end
+        if session.closing or properties.loading or resetting then return end
+        local color = colorFromPreference(properties.color)
+        if color then acceptAdjustment("color", color) end
         -- All colored composites for this mask are already cached on disk.
         -- Selecting another color only switches the displayed image path.
         if properties.compositePaths then
@@ -1396,18 +1602,19 @@ function FocusMask.showDialog(photo)
         refreshDisplayedImage()
       end)
       properties:addObserver("opacityStep", function()
-        if resetting then return end
+        if session.closing or properties.loading or resetting then return end
         local step = tonumber(properties.opacityStep)
+        trace("opacity observer step=" .. tostring(step))
         if not step or step < 0 or step > 18 or step ~= math.floor(step) then
-          properties.opacityStep = opacityStepFromPercent(displayedOpacity)
+          restoreControl("opacityStep", opacityStepFromPercent(displayedOpacity))
           return
         end
+        acceptAdjustment("opacityStep", step)
         scheduleOpacityUpdate()
       end)
 
       local function resetToDefault()
-        if resetting or not properties.resetEnabled or session.closing then return end
-        clearRetainedSettings(pluginPrefs)
+        if session.closing or resetting or not properties.resetEnabled then return end
         resetting = true
         properties.quality = configuredDefaults.quality
         properties.sensitivity = configuredDefaults.sensitivity
@@ -1416,7 +1623,9 @@ function FocusMask.showDialog(photo)
         properties.color = configuredDefaults.color
         properties.showMask = true
         properties.showFocusPoints = false
+        captureControls()
         resetting = false
+        retainDialogSettings(pluginPrefs, intended)
 
         properties.compositePath = properties.compositePaths
           and properties.compositePaths[properties.color] or nil
@@ -1426,86 +1635,150 @@ function FocusMask.showDialog(photo)
         scheduleOpacityUpdate()
       end
 
-      -- Prepare the catalog photo's AF geometry independently from the image
-      -- analysis. The checkbox remains disabled until availability is known.
-      session.activeWorkers = session.activeWorkers + 1
-      LrTasks.startAsyncTask(function()
-        local geometryOk, geometryOrError = LrTasks.pcall(
-          prepareMarkerGeometry, session, photo)
-        local updateOk, updateError = LrTasks.pcall(function()
-          if not session.closing then
-            session.markerGeometryReady = true
-            if geometryOk and geometryHasVisibleMarkers(geometryOrError) then
-              session.markerGeometryAvailable = true
-              properties.showFocusPointsEnabled = true
-              properties.showFocusPointsTooltip =
-                "Show the same AF focus points and detected areas displayed in the Focus Points Viewer."
-              session.markerStatusText = session.markerAlignmentWarning
-                and "Focus points may not align with Upright/perspective transforms."
-                or ""
-            elseif geometryOk then
-              session.markerGeometryAvailable = false
-              properties.showFocusPointsEnabled = false
-              session.markerStatusText = "No visible AF markers are available for this photograph."
-            else
-              session.markerGeometryAvailable = false
-              properties.showFocusPointsEnabled = false
-              session.markerStatusText = "Focus points unavailable: " ..
-                tostring(geometryOrError)
-              Log.logWarn("FocusMask", session.markerStatusText)
-            end
-            properties.statusText = session.markerStatusText
-            refreshDisplayedImage()
-          end
-        end)
-        if not updateOk then
-          Log.logError("FocusMask", "Unable to update AF marker availability: " ..
-            tostring(updateError))
+      local function preparePoints()
+        local ok, geometry = LrTasks.pcall(prepareMarkerGeometry, session)
+        if session.closing then return end
+        session.markerGeometryReady = true
+        session.markerGeometryAvailable = ok and geometryHasVisibleMarkers(geometry)
+        if session.markerGeometryAvailable then
+          session.markerStatusText = session.markerAlignmentWarning
+            and "Focus points may not align with Upright/perspective transforms." or ""
+          properties.showFocusPointsTooltip = session.markerAlignmentWarning
+            and session.markerStatusText or "Show the same AF focus points and detected areas displayed in the Focus Points Viewer."
+        else
+          session.markerStatusText = ok and "No visible AF markers are available for this photograph."
+            or ("Focus points unavailable: " .. tostring(geometry))
+          properties.showFocusPointsTooltip = session.markerStatusText
+          if not ok then Log.logWarn("FocusMask", session.markerStatusText) end
         end
-        session.activeWorkers = session.activeWorkers - 1
-      end)
+        if not properties.loading then
+          properties.showFocusPointsEnabled = session.markerGeometryAvailable
+          if not properties.busy then properties.statusText = session.markerStatusText end
+        end
+      end
 
-      -- Initial processing begins after the modal's controls are constructed.
-      session.activeWorkers = session.activeWorkers + 1
-      LrTasks.startAsyncTask(function()
-        local workerOk, resultPath, resultWidth, resultHeight, resultMask,
-            resultComposites =
-          LrTasks.pcall(getQualityMask, session, initialQuality,
-            displayedMethod, displayedSensitivity, displayedOpacity)
-        local updateOk, updateError = LrTasks.pcall(function()
-          if not session.closing then
-            if workerOk then
-              properties.imagePath = resultPath
-              properties.maskPath = resultMask
-              properties.compositePaths = resultComposites
-              properties.compositePath = resultComposites[properties.color]
-              displayedWidth, displayedHeight = resultWidth, resultHeight
-              properties.dimensionsText = formatDimensions(resultWidth, resultHeight)
-              properties.selectionInfoText = displayedMethod .. " | "
-                .. properties.dimensionsText
-              properties.statusText = session.markerStatusText or ""
-              refreshDisplayedImage()
-            else
-              properties.statusText = "Sharpness analysis failed: " .. tostring(resultPath)
-              Log.logWarn("FocusMask", properties.statusText)
-            end
-            updateEnabled(true)
-          end
-        end)
-        if not updateOk then
-          Log.logError("FocusMask", "Unable to update initial mask: " .. tostring(updateError))
+      -- Give Lightroom a paint opportunity at real stage boundaries. Closing
+      -- during that yield cancels the next stage, never the active command.
+      local function stage(caption)
+        if session.closing then return false end
+        properties.caption = caption
+        LrTasks.yield()
+        return not session.closing
+      end
+
+      local function initialize()
+        LrTasks.yield()
+        if session.closing then return end
+        PlatformUtils.initialize()
+        if session.closing then return end
+        local available, reason = PlatformUtils.getFocusMaskAvailability()
+        if not available then error(reason or "Focus Mask unavailable") end
+        initializeSource(session)
+        if session.closing then return end
+        local w, h = qualityDimensions(session, initialQuality)
+        if (w ~= session.sourceWidth or h ~= session.sourceHeight)
+            and not stage(PROCESS_CAPTION["resize"]) then return end
+        local ok, path, width, height = LrTasks.pcall(getQualityImage, session, initialQuality)
+        if session.closing then return end
+        if not ok then
+          Log.logWarn("FocusMask", "Resize failed, using Max: " .. tostring(path))
+          displayedQuality = "Max"
+          restoreControl("quality", displayedQuality)
+          path, width, height = session.sourcePath, session.sourceWidth, session.sourceHeight
         end
-        session.activeWorkers = session.activeWorkers - 1
-      end)
+        displayedWidth, displayedHeight = width, height
+        properties.imagePath = path
+        properties.displayPath = path
+        properties.dimensionsText = formatDimensions(width, height)
+        properties.selectionInfoText = displayedMethod .. " | " .. properties.dimensionsText
+
+        -- Only requested markers are part of the initial result. Otherwise
+        -- availability can finish independently, even after controls unlock.
+        if not properties.showFocusPoints then
+          runWorker(session, function()
+            local prepared, err = LrTasks.pcall(preparePoints)
+            if not prepared then
+              Log.logWarn("FocusMask", "Unable to update AF availability: " .. tostring(err))
+            end
+          end)
+        end
+        local _, _, _, mask, composites = getQualityMask(session, displayedQuality,
+          displayedMethod, displayedSensitivity, displayedOpacity, stage)
+        if session.closing then return end
+        properties.maskPath = mask
+        properties.compositePaths = composites
+        properties.compositePath = composites[properties.color]
+        properties.displayPath = properties.compositePath
+        properties.statusText = session.markerStatusText
+        if properties.showFocusPoints then
+          preparePoints()
+          if session.closing then return end
+          properties.statusText = session.markerStatusText
+          if session.markerGeometryAvailable then
+            if not stage(PROCESS_CAPTION["render-markers"]) then return end
+            refreshDisplayedImage(true)
+            if session.closing then return end
+          end
+        end
+        session.onProcess = function(caption) beginStage(imageJob, caption) end
+        finishProgress()
+        properties.loading = false
+        properties.ready = true
+        properties.showFocusPointsEnabled = session.markerGeometryAvailable
+        updateEnabled(true)
+        -- Enable once. Disabling a focused slider in a floating window can
+        -- interrupt Lightroom before the processing worker is even posted.
+        properties.opacityEnabled = true
+        properties.sensitivityEnabled = true
+        Log.flush()
+        session.traceUpdates = pluginPrefs.loggingLevel == "DEBUG" or pluginPrefs.loggingLevel == "FULL"
+        trace("ready")
+      end
+
+      local function failed(err)
+        if session.closing then return end
+        local message = properties.caption:gsub("…$", "") .. " failed: " .. tostring(err)
+        Log.logError("FocusMask", message)
+        properties.progressVisible = false
+        notice(message)
+        properties.busy = false
+        -- Keep the error and Close button available until dismissal.
+      end
 
       local f = LrView.osFactory()
       local imageView = f:picture {
-        bind_to_object = properties,
-        width = session.displayWidth,
-        height = session.displayHeight,
+        width = session.pictureWidth, height = session.pictureHeight,
         value = LrView.bind { key = "displayPath", object = properties },
-        place_horizontal = 0.5,
-        place_vertical = 0.5,
+        place_horizontal = 0.5, place_vertical = 0.5,
+      }
+      -- Windows static_text paints an opaque native background. Keep the
+      -- lettering and fill together in one RGB image for each stage.
+      local progressImages = {}
+      for operation, caption in pairs(PROCESS_CAPTION) do
+        progressImages[caption] = _PLUGIN:resourceId(
+          "assets/imgs/focusmask-progress-" .. operation .. ".png")
+      end
+      local progress = f:picture {
+        value = LrView.bind {
+          key = "caption", object = properties,
+          transform = function(caption) return progressImages[caption] end,
+        },
+        visible = LrView.bind { key = "progressVisible", object = properties },
+        -- The progress PNGs are drawn at twice the intended display size.
+        width = 240, height = 38, frame_width = 0,
+        fill_horizontal = 0, fill_vertical = 0,
+        place_horizontal = 0.5, place_vertical = 0.5,
+      }
+      local errorNotice = f:static_text {
+        title = LrView.bind { key = "noticeText", object = properties },
+        tooltip = LrView.bind { key = "noticeText", object = properties },
+        visible = LrView.bind { key = "noticeVisible", object = properties },
+        width = math.min(540, session.imageAreaWidth), height = 60,
+        alignment = "center", place_horizontal = 0.5, place_vertical = 0.5,
+        text_color = LrColor(1, 0.25, 0.05),
+        mouse_down = function()
+          if not session.closing and properties.ready then properties.noticeVisible = false end
+        end,
       }
 
       local methodControl = f:row {
@@ -1528,15 +1801,18 @@ function FocusMask.showDialog(photo)
         },
       }
       local qualityControl = f:row {
+        place_vertical = 0.5,
         fill_horizontal = 0,
         margin = 0,
         spacing = 4,
         f:static_text {
+          place_vertical = 0.5,
           title = "Quality:",
           tooltip = "Select the resolution used to generate the Focus Mask. Higher quality provides more detail but requires more processing time.",
           fill_horizontal = 0,
         },
         f:popup_menu {
+          place_vertical = 0.5,
           fill_horizontal = 0,
           bind_to_object = properties,
           tooltip = "Select the resolution used to generate the Focus Mask. Higher quality provides more detail but requires more processing time.",
@@ -1550,15 +1826,18 @@ function FocusMask.showDialog(photo)
         },
       }
       local sensitivityControl = f:row {
+        place_vertical = 0.5,
         fill_horizontal = 0,
         margin = 0,
         spacing = 4,
         f:static_text {
+          place_vertical = 0.5,
           title = "Sensitivity:",
           tooltip = "Adjust how much image detail is highlighted. Higher values include more areas; lower values highlight only stronger sharpness responses.",
           fill_horizontal = 0,
         },
         f:slider {
+          place_vertical = 0.5,
           fill_horizontal = 0,
           bind_to_object = properties,
           tooltip = "Adjust how much image detail is highlighted. Higher values include more areas; lower values highlight only stronger sharpness responses.",
@@ -1572,6 +1851,7 @@ function FocusMask.showDialog(photo)
           },
         },
         f:static_text {
+          place_vertical = 0.5,
           bind_to_object = properties,
           title = LrView.bind {
             key = "sensitivity",
@@ -1585,13 +1865,16 @@ function FocusMask.showDialog(photo)
         },
       }
       local showMaskControl = f:checkbox {
+        place_vertical = 0.5,
         title = "Show Mask",
         tooltip = "Show or hide the Focus Mask overlay.",
         fill_horizontal = 0,
         bind_to_object = properties,
         value = LrView.bind { key = "showMask", object = properties },
+        enabled = LrView.bind { key = "ready", object = properties },
       }
       local showFocusPointsControl = f:checkbox {
+        place_vertical = 0.5,
         title = "Show Focus Points",
         tooltip = LrView.bind {
           key = "showFocusPointsTooltip", object = properties,
@@ -1604,15 +1887,18 @@ function FocusMask.showDialog(photo)
         },
       }
       local colorControl = f:row {
+        place_vertical = 0.5,
         fill_horizontal = 0,
         margin = 0,
         spacing = 4,
         f:static_text {
+          place_vertical = 0.5,
           title = "Color:",
           tooltip = "Select the color used for the Focus Mask overlay.",
           fill_horizontal = 0,
         },
         f:popup_menu {
+          place_vertical = 0.5,
           fill_horizontal = 0,
           bind_to_object = properties,
           tooltip = "Select the color used for the Focus Mask overlay.",
@@ -1629,15 +1915,18 @@ function FocusMask.showDialog(photo)
         },
       }
       local opacityControl = f:row {
+        place_vertical = 0.5,
         fill_horizontal = 0,
         margin = 0,
         spacing = 4,
         f:static_text {
+          place_vertical = 0.5,
           title = "Opacity:",
           tooltip = "Adjust the transparency of the Focus Mask overlay.",
           fill_horizontal = 0,
         },
         f:slider {
+          place_vertical = 0.5,
           fill_horizontal = 0,
           bind_to_object = properties,
           tooltip = "Adjust the transparency of the Focus Mask overlay.",
@@ -1650,6 +1939,7 @@ function FocusMask.showDialog(photo)
           enabled = LrView.bind { key = "opacityEnabled", object = properties },
         },
         f:static_text {
+          place_vertical = 0.5,
           bind_to_object = properties,
           title = LrView.bind {
             key = "opacityStep",
@@ -1664,78 +1954,65 @@ function FocusMask.showDialog(photo)
           fill_horizontal = 0,
         },
       }
-      local selectionInfo = f:static_text {
-        bind_to_object = properties,
-        title = LrView.bind { key = "selectionInfoText", object = properties },
-        width = 190,
-        fill_horizontal = 0,
-        truncation = "middle",
-      }
-      local statusInfo = f:static_text {
-        bind_to_object = properties,
-        title = LrView.bind { key = "statusText", object = properties },
-        -- Bound this dynamic text so a long AF status cannot enlarge the
-        -- accessory row beyond the width accounted for by dialog sizing.
-        width = 200,
-        fill_horizontal = 0,
-        truncation = "tail",
-        text_color = LrColor("red"),
-      }
       local resetButton = f:push_button {
+        fill_horizontal = 0, place_vertical = 0.5,
         title = "Reset to Default",
         enabled = LrView.bind { key = "resetEnabled", object = properties },
         action = resetToDefault,
       }
-      local controlBar
-      local controlSpacing = 8
-      local groupSpacing = 20
-      controlBar = f:row {
-        fill_horizontal = 1,
-        margin = 0,
-        spacing = 0,
-        -- Method remains constructed above so the control can be restored
-        -- without rebuilding it, but is intentionally hidden for now.
-        qualityControl,
-        f:spacer { width = controlSpacing },
-        sensitivityControl,
-        f:spacer { width = groupSpacing },
-        showMaskControl,
-        f:spacer { width = controlSpacing },
-        colorControl,
-        f:spacer { width = controlSpacing },
-        opacityControl,
-        f:spacer { width = groupSpacing },
-        showFocusPointsControl,
-        f:spacer { width = groupSpacing },
-        resetButton,
-        f:spacer { width = controlSpacing },
-        statusInfo,
+      local closeButton = f:push_button {
+        fill_horizontal = 0, place_vertical = 0.5,
+        title = "    Close    ", -- Match the main floating viewer's native button sizing.
+        action = function()
+          if session.closing or not session.handles then return end
+          requestClose(session)
+          session.handles.close()
+        end,
       }
-
-      local imageArea = f:view {
-        width = session.imageAreaWidth,
-        height = session.imageAreaHeight,
-        imageView,
-      }
-      LrDialogs.presentModalDialog {
-        title = "Focus Mask",
-        resizable = false,
-        contents = f:column {
-          imageArea,
+      -- The column takes the wider of the fixed viewport and the native
+      -- controls. Only the gap before Close absorbs any surplus width.
+      local groupGap = 16
+      local controlBar = f:row {
+        margin_horizontal = 16, margin_vertical = CONTROL_BAR_PADDING_Y,
+        spacing = 0, fill_horizontal = 1,
+        f:row {
+          margin = 0, spacing = groupGap, fill_horizontal = 0, place_vertical = 0.5,
+          qualityControl, sensitivityControl, showMaskControl, colorControl,
+          opacityControl, showFocusPointsControl, resetButton,
         },
-        accessoryView = controlBar,
-        actionVerb = "Close",
-        cancelVerb = "< exclude >",
+        f:spacer { width = groupGap, fill_horizontal = 1 },
+        closeButton,
       }
-      retainDialogSettings(pluginPrefs, properties)
+      local imageArea = f:view {
+        fill_horizontal = 0, place_horizontal = 0.5,
+        width = session.imageAreaWidth, height = session.imageAreaHeight,
+        margin = 0, place = "overlapping",
+        WIN_ENV and progress or imageView,
+        errorNotice,
+        WIN_ENV and imageView or progress,
+      }
+      LrDialogs.presentFloatingDialog(_PLUGIN, {
+        title = title, blockTask = true,
+        contents = f:column { spacing = 0, imageArea, controlBar },
+        onShow = function(handles)
+          if session.closing or session.started then return end
+          session.started, session.handles = true, handles
+          local protect = LrTasks.canYield() and LrTasks.pcall or pcall
+          local posted, postError = protect(runWorker, session, function()
+            local ok, err = LrTasks.pcall(initialize)
+            if not ok then failed(err) end
+          end)
+          if not posted then failed(postError) end
+        end,
+        windowWillClose = function()
+          requestClose(session)
+          session.handles = nil
+        end,
+      })
+      requestClose(session)
     end)
 
   end)
-
-  if session then
-    session.closing = true
-    while session.activeWorkers > 0 do LrTasks.sleep(0.05) end
-  end
 
   local cleanupOk, cleanupError = true, nil
   if session then
@@ -1750,7 +2027,6 @@ function FocusMask.showDialog(photo)
   end
   if errorText then
     Log.logError("FocusMask", errorText)
-    LrDialogs.message("Focus Mask", errorText)
     return false, errorText
   end
   return true

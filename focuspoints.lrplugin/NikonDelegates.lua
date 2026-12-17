@@ -323,6 +323,7 @@ function getPDAfPoints(photo, metadata)
        The complicated logic to handle Nikon DSLR AF points is not changed to avoid regressions.
        Instead, the PrimaryAFPoint is handled just like any other active AF Point.
   --]]
+  local logPoint, finishPoints = PointsUtils.newAfPointLogger("Nikon")
   if primaryPoint then
     local pointType
     if focusPointsTable and #focusPointsTable >= 1 then
@@ -334,7 +335,7 @@ function getPDAfPoints(photo, metadata)
       -- no other focus points, use the standard focus point shape
       pointType = DefaultDelegates.POINTTYPE_AF_FOCUS_BOX
     end
-    if addFocusPointsToResult(result, pointType, primaryPoint) then
+    if addFocusPointsToResult(result, pointType, primaryPoint, logPoint) then
       FocusInfo.focusPointsInFocus = true
     else
       return nil
@@ -343,12 +344,14 @@ function getPDAfPoints(photo, metadata)
 
   -- Add the active focus points
   if focusPointsTable then
-    if addFocusPointsToResult(result, DefaultDelegates.POINTTYPE_AF_FOCUS_BOX, focusPointsTable) then
+    if addFocusPointsToResult(result, DefaultDelegates.POINTTYPE_AF_FOCUS_BOX, focusPointsTable, logPoint) then
       FocusInfo.focusPointsInFocus = true
     else
       return nil
     end
   end
+
+  finishPoints()
 
   -- Add the inactive points
   if inactivePointsTable then
@@ -464,12 +467,12 @@ end
 
 --[[----------------------------------------------------------------------------
   private boolean
-  addFocusPointsToResult(table result, string focusPointType, table focusPointTable)
+  addFocusPointsToResult(table result, string focusPointType, table focusPointTable, function logPoint)
 
   Add the focus point coordinates/dimensions found to the table of focus points
   to be rendered in the next step.
 ------------------------------------------------------------------------------]]
-function addFocusPointsToResult(result, focusPointType, focusPointTable)
+function addFocusPointsToResult(result, focusPointType, focusPointTable, logPoint)
   if focusPointTable then
     for _,value in pairs(focusPointTable) do
       local focusPointName = normalizeFocusPointName(value)
@@ -492,9 +495,9 @@ function addFocusPointsToResult(result, focusPointType, focusPointTable)
           h = DefaultDelegates.focusPointDimen[2]
         end
 
-        if focusPointType == DefaultDelegates.POINTTYPE_AF_FOCUS_BOX then
-          Log.logInfo("Nikon",string.format(
-            "Focus point detected at [x=%s, y=%s, w=%s, h=%s]", x, y, w, h))
+        if logPoint then
+          logPoint(string.format(
+            "Focus point detected at [x=%s, y=%s, w=%s, h=%s]", x, y, w, h), focusPointName)
         end
 
         table.insert(result.points, {

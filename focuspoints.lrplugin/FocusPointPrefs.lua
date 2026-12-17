@@ -32,6 +32,7 @@ local LrApplication   = import  'LrApplication'
 local LrColor         = import  'LrColor'
 local LrDialogs       = import  'LrDialogs'
 local LrFileUtils     = import  'LrFileUtils'
+local LrFunctionContext = import 'LrFunctionContext'
 local LrHttp          = import  'LrHttp'
 local LrPrefs         = import  'LrPrefs'
 local LrShell         = import  'LrShell'
@@ -171,11 +172,12 @@ FocusPointPrefs.kbdShortcutsUnflagNext         = "U"
 FocusPointPrefs.kbdShortcutsRejectNext         = "X"
 FocusPointPrefs.kbdShortcutsStraighten         = "sS"
 FocusPointPrefs.kbdShortcutsStraightenReset    = "rR"
+FocusPointPrefs.kbdShortcutsFocusMask          = "mM"
 FocusPointPrefs.kbdShortcutsCheckLog           = "lL"
 FocusPointPrefs.kbdShortcutsHelpOnFocusResults = "?fF"
 FocusPointPrefs.kbdShortcutsHelpOnShortcuts    = "kK"
 FocusPointPrefs.kbdShortcutsHelpFAQ            = "hH"
-FocusPointPrefs.kbdShortcutsUserManual         = "mM"
+FocusPointPrefs.kbdShortcutsUserManual         = ""
 FocusPointPrefs.kbdShortcutsClose              = "cC"
 
 -- Local variables -------------------------------------------------------------
@@ -188,6 +190,20 @@ local FOCUS_MASK_UI_AVAILABLE_KEY = "_focusMaskUiAvailable"
 local FOCUS_MASK_UI_TOOLTIP_KEY = "_focusMaskUiTooltip"
 local IMAGEMAGICK_UI_AVAILABLE_KEY = "_imageMagickUiAvailable"
 local IMAGEMAGICK_UI_TOOLTIP_KEY = "_imageMagickUiTooltip"
+
+-- Preferences can be changed before the first Focus Mask window is opened.
+-- Clear only the persisted snapshot, never an open window's controls.
+local function clearRetainedFocusMaskSettings(prefs)
+  for _, suffix in ipairs { "Quality", "Sensitivity", "Color", "Opacity", "ShowFocusPoints" } do
+    local key = "focusMaskRetained" .. suffix
+    if prefs[key] ~= nil then prefs[key] = nil end
+  end
+end
+
+LrPrefs.prefsForPlugin(nil):addObserver("focusMaskRetainDialogChanges",
+  function(prefs, _, enabled)
+    if not enabled then clearRetainedFocusMaskSettings(prefs) end
+  end)
 
 --[[----------------------------------------------------------------------------
   public void
@@ -230,7 +246,8 @@ function FocusPointPrefs.InitializePrefs(prefs)
   if not prefs.focusMaskSensitivity             then prefs.focusMaskSensitivity         = 5         end
   if not prefs.focusMaskColor                   then prefs.focusMaskColor               = "green"   end
   if prefs.focusMaskColor == "blue" then prefs.focusMaskColor = "green" end
-  if not prefs.focusMaskRetainDialogChanges     then prefs.focusMaskRetainDialogChanges = false     end
+  if prefs.focusMaskRetainDialogChanges == nil then prefs.focusMaskRetainDialogChanges = false end
+  if not prefs.focusMaskRetainDialogChanges then clearRetainedFocusMaskSettings(prefs) end
   if     prefs.checkForUpdates           == nil then prefs.checkForUpdates              = true      end
   if     prefs.keyboardInput             == nil then prefs.keyboardInput                = FocusPointPrefs.kbdInputRegular end
   if     prefs.previewFallback           == nil then prefs.previewFallback              = true      end
@@ -578,7 +595,8 @@ function FocusPointPrefs.startVersionCheck()
   -- Need to execute this as a collaborative task
   Log.logInfo("System", "Update Check: started")
 
-  LrTasks.startAsyncTask( function()
+  local function checkVersion(context)
+    context:addCleanupHandler(Log.close)
     local body, url
 
     -- By default, if an error occurs, it is assumed that there is no update available
@@ -618,6 +636,10 @@ function FocusPointPrefs.startVersionCheck()
       resultOfCheck = "Update to version " .. latestVersion .. " available"
     end
     Log.logInfo("System", "Update Check: finished. " .. resultOfCheck)
+  end
+
+  LrTasks.startAsyncTask(function()
+    LrFunctionContext.callWithContext("checkVersion", checkVersion)
   end)
 
 end
@@ -1541,7 +1563,7 @@ function FocusPointPrefs.genSectionsForBottomOfDialog( f, propertyTable )
         f:row {
           spacing = 0,
           f:static_text {
-            title = "Retain Dialog Changes. Save Quality, Sensitivity, and Color changes when closing the Focus Mask dialog.\nThese values will be restored the next time it is opened.",
+            title = "Retain Dialog Changes. New windows use the last adjusted window’s Quality, Sensitivity, Color,\nOpacity and Show Focus Points settings. Turning this off clears the saved settings.",
           },
         },
       },
@@ -1580,10 +1602,15 @@ function FocusPointPrefs.genSectionsForBottomOfDialog( f, propertyTable )
         f:push_button {
           title = "Show log file",
           action = function()
+            Log.flush()
             local logFileName = Log.getLogFileName()
-            if LrFileUtils.exists(logFileName)then
+            local exists = Log.fileExists()
+            if Log.getFailure() then
+              LrDialogs.message("Unable to write the log file", Log.getFailure(), "warning")
+            end
+            if exists then
               LrShell.revealInShell(logFileName)
-            else
+            elseif not Log.getFailure() then
               LrDialogs.message('No log file written. Set logging level other than "None".')
             end
           end,

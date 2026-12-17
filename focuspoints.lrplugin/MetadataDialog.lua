@@ -1,6 +1,6 @@
 --[[
-  Original work © Whizzbang Inc
-  Ongoing maintenance and modifications © 2026 Karsten Gieselmann
+  Original work Â© Whizzbang Inc
+  Ongoing maintenance and modifications Â© 2026 Karsten Gieselmann
 
   Licensed under the Apache License, Version 2.0 (the "License");
   you may not use this file except in compliance with the License.
@@ -57,6 +57,7 @@ function MetadataDialog.showDialog(
 
   LrFunctionContext.callWithContext("showMetadataDialog", function(context)
     local prefs = LrPrefs.prefsForPlugin( nil )
+
 
     local bool_to_number={ [true]=1, [false]=0 }
 
@@ -320,6 +321,7 @@ function MetadataDialog.showDialog(
     properties.column3 = column3
 
     -- Open the dialog window
+    Log.flush()
     result = LrDialogs.presentModalDialog {
       title = "Metadata for " .. photo:getRawMetadata("path"),
       resizable = false,  -- resizable dialog makes no sense if scrolled view doesn't resize as well

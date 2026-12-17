@@ -20,15 +20,14 @@
 
   Purpose of this module:
   Add a logging facility to the plugin.
-  Uses the SDK's LrLogger infrastructure to log defined data during the plugin's
-  execution to the file "FocusPoints.log" in LrC's log folder.
+  Write FocusPoints.log in Lightroom Classic's log folder using buffered Lua I/O.
 ------------------------------------------------------------------------------]]
 local Log = {}
 
 -- Imported LR namespaces
 local LrApplication    = import  'LrApplication'
 local LrFileUtils      = import  'LrFileUtils'
-local LrLogger         = import  'LrLogger'
+local LrDate           = import  'LrDate'
 local LrPathUtils      = import  'LrPathUtils'
 local LrPrefs          = import  'LrPrefs'
 local LrSystemInfo     = import  'LrSystemInfo'
@@ -38,8 +37,56 @@ local GlobalDefs       = require 'GlobalDefs'
 local KeyboardLayout   = require 'KeyboardLayout'
 
 local logName   = "FocusPoints"
-local logger    = LrLogger(logName)
-logger:enable("logfile")
+local newline = WIN_ENV and "\r\n" or "\n"
+
+-- The SDK and the development toolkit can load Log.lua through different
+-- require caches. Share one writer in the plugin's Lua environment.
+_G.focusPointsLogWriter = _G.focusPointsLogWriter or {}
+local writer = _G.focusPointsLogWriter
+
+-- File methods can return nil plus an error or raise an exception.
+-- Avoid repeated failing I/O until the next reset. Never log recursively.
+local function checkFileResult(ok, result, detail)
+  if ok and result then return true end
+  writer.failure = tostring((ok and detail or result) or "Log file unavailable")
+  return false
+end
+
+function Log.close()
+  local file = writer.file
+  writer.file = nil
+  if file then checkFileResult(pcall(file.close, file)) end
+end
+
+function Log.flush()
+  local file = writer.file
+  if file and not checkFileResult(pcall(file.flush, file)) then Log.close() end
+end
+
+function Log.getFailure()
+  return writer.failure
+end
+
+local function openFile()
+  local path = Log.getLogFileName()
+  local folder = LrPathUtils.parent(path)
+  if not LrFileUtils.exists(folder) then
+    local ok, err = LrFileUtils.createAllDirectories(folder)
+    if not ok then return nil, err end
+  end
+  return io.open(path, "ab")
+end
+
+local function writeEntry(level, message)
+  if not writer.file then
+    local file, err = openFile()
+    if not file then return nil, err end
+    writer.file = file
+  end
+  local timestamp = LrDate.timeToUserFormat(LrDate.currentTime(), "%m/%d/%Y %H:%M:%S")
+  local severity = level == "FULL" and "DEBUG" or level
+  return writer.file:write(timestamp .. " " .. severity .. "\t" .. message .. newline)
+end
 
 Log.warningsEncountered = nil
 Log.errorsEncountered   = nil
@@ -103,14 +150,11 @@ local function doLog(level, group, message)
   end
 
   local str = string.format("%20s | %s", string.upper(string.sub(group, 1, 20)), message)
-  if level == "ERROR" then
-    logger:error(str)
-  elseif level == "WARN" then
-    logger:warn(str)
-  elseif level == "INFO" then
-    logger:info(str)
-  else
-    logger:debug(str)
+  if writer.failure then return end
+  if not checkFileResult(pcall(writeEntry, level, str)) then
+    Log.close()
+  elseif level == "WARN" or level == "ERROR" then
+    Log.flush()
   end
 end
 
@@ -171,10 +215,10 @@ end
   getLogFileName()
 
   Retrieves the full path name of the plugin log file.
-  Returns nil if no log file exists.
+  The path is available even before the first qualifying message.
 
   LrC 14 logs interface note (Oct 2024):
-  We (Adobe) have changed the log file location for the LrLogger interface.
+  Keep the original SDK logfile locations for support and troubleshooting.
   The timestamps are no longer appended to the folders. The updated locations are:
   Win: C:\Users\<user>\AppData\Local\Adobe\Lightroom\Logs\LrClassicLogs\
   Mac: /Users/<user>/Library/Logs/Adobe/Lightroom/LrClassicLogs/
@@ -208,7 +252,12 @@ end
   Returns true if a log file exists.
 ------------------------------------------------------------------------------]]
 function Log.fileExists()
-  return LrFileUtils.exists(Log.getLogFileName())
+  local ok, exists = pcall(LrFileUtils.exists, Log.getLogFileName())
+  if not ok then
+    writer.failure = tostring(exists)
+    return false
+  end
+  return exists
 end
 
 --[[----------------------------------------------------------------------------
@@ -218,11 +267,13 @@ end
   Delete/reset log file. Called during Log.initialize().
 ------------------------------------------------------------------------------]]
 function Log.delete()
-  -- delete / reset log
-  local logFileName = Log.getLogFileName()
+  writer.failure = nil
+  Log.close()
+  local path = Log.getLogFileName()
   if Log.fileExists() then
-    if not LrFileUtils.delete(logFileName) then
-      Log.logWarn("Utils", "Error deleting log file " .. logFileName)
+    local ok, deleted = pcall(LrFileUtils.delete, path)
+    if not ok or not deleted then
+      Log.logWarn("Utils", "Error deleting log file " .. path)
     end
   end
 end
@@ -247,7 +298,7 @@ function Log.sysInfo()
   if not WIN_ENV then
     osName = "macOS "
   end
-  Log.logInfo("System", "'" .. prefs.loggingLevel .. "' logging to " .. Log.getLogFileName())
+  Log.logInfo("System", "'" .. (prefs.loggingLevel or "AUTO") .. "' logging to " .. Log.getLogFileName())
   Log.logInfo("System",
     string.format("Running plugin version %s%s in Lightroom Classic %s.%s on %s%s",
       GlobalDefs.pluginDetailedVersion, pluginMode(), LrApplication.versionTable().major, LrApplication.versionTable().minor,
