@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE typemap [
-<!ELEMENT typemap (type)*>
+<!ELEMENT typemap (type)+>
 <!ELEMENT type (#PCDATA)>
 <!ELEMENT include (#PCDATA)>
 <!ATTLIST type name CDATA #REQUIRED>
@@ -17,5 +17,5 @@
 <!ATTLIST include file CDATA #REQUIRED>
 ]>
 <typemap>
-   
+   <include file="type-ghostscript.xml"/>
 </typemap>

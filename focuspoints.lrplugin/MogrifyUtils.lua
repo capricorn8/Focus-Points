@@ -313,7 +313,6 @@ local function mogrifyExecute(photo, params)
     commandLine = '\"' .. mogrifyPath .. '\"' .. ' -script ' .. '\"' .. scriptName .. '\"'
     Log.logDebug("Mogrify", commandLine)
     local executeOk, result = LrTasks.pcall(LrTasks.execute, '\"' .. commandLine .. '\"')
-    local executeOk, result = true, 1
     if executeOk then
       returnCode = result
     else
