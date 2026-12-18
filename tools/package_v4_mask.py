@@ -117,6 +117,218 @@ def fail(message: str) -> None:
     raise PackageError(message)
 
 
+# Layout 1 keeps the Git payloads. Only these three descriptors are importable.
+TARGETS = ("combined", "windows", "macos")
+LOCK_PATH = "tools/v4-mask.lock.json"
+
+
+def descriptor(family, platform, source, fmt, required, directories, configurations):
+    host = platform.split("-")[0]
+    return dict(family=family, platform=platform, host=host, source_kind=source,
+                component_id=family.lower() + "-" + platform,
+                destination=f"bin/{family}/{platform}", payload_format=fmt,
+                files=tuple(required), directories=tuple(directories),
+                integrity="archive-and-tree-sha256",
+                compatibility="git-inputs" if source == "actions" else "upstream-version",
+                configurations=configurations)
+
+
+def component_catalog():
+    catalog = {}
+    for key, old in COMPONENTS.items():
+        family, platform = old["cache_path"].parts
+        prefix = platform + "/" if platform == "macos-arm64" else ""
+        required = [name.removeprefix(prefix) for name in old["required"]]
+        dirs = [name for name in required if name == "_internal" or name.endswith("ImageMagick-7")]
+        spec = descriptor(family, platform, "actions", old["payload_format"],
+                          [x for x in required if x not in dirs], dirs, {"original": ()})
+        spec.update(old)
+        catalog[key] = spec
+    catalog["windows-imagemagick"] = descriptor(
+        "ImageMagick", "windows-x86_64", "actions", "nested-zip",
+        ("bin/magick.exe", "bin/sRGB.icc", "LICENSE-ImageMagick.md", "LICENSE-libjpeg-turbo.md",
+         "NOTICE.txt", "README.ijg") + tuple("bin/" + name + ".xml" for name in
+         "colors configure delegates english locale log mime policy thresholds type".split()),
+        ("bin",), {"D-system": ("omit:bin/vcomp140.dll",), "D-bundled": (), "B": ()})
+    catalog["windows-imagemagick"].update(
+        artifact_name="ImageMagick-windows-x86_64-{variant}",
+        workflow_path=".github/workflows/build-imagemagick-windows-x86_64.yml",
+        inputs=("focuspoints.lrplugin/build/imagemagick-windows-x86_64/build.ps1",
+                ".github/workflows/build-imagemagick-windows-x86_64.yml"))
+    catalog["windows-exiftool"] = descriptor(
+        "ExifTool", "windows-x86_64", "upstream", "zip",
+        ("exiftool.exe", "exiftool_files/exiftool.pl", "exiftool_files/perl.exe",
+         "exiftool_files/perl532.dll", "exiftool_files/LICENSE",
+         "exiftool_files/Licenses_Strawberry_Perl.zip", "exiftool_files/lib/Image/ExifTool.pm"),
+        ("exiftool_files", "exiftool_files/lib"), {"13.66": ("rename-launcher",)})
+    catalog["macos-exiftool"] = descriptor(
+        "ExifTool", "macos-perl", "upstream", "tar.gz",
+        ("exiftool", "lib/Image/ExifTool.pm", "README"), ("lib",), {"13.66": ("perl-subtree",)})
+    return catalog
+
+
+CATALOG = component_catalog()
+
+
+def validate_descriptors(specs):
+    # Closed registry. New identities or policies require a reviewed schema change.
+    canonical = component_catalog()
+    if not isinstance(specs, dict) or set(specs) != set(canonical):
+        fail("Incomplete or unknown descriptor set")
+    destinations = set()
+    for key, spec in specs.items():
+        if spec != canonical[key]:
+            fail(f"Invalid component descriptor: {key}")
+        destination = validate_rel_path(spec["destination"]).casefold()
+        if any(destination == d or destination.startswith(d + "/") or
+               d.startswith(destination + "/") for d in destinations):
+            fail("Component destination collision")
+        destinations.add(destination)
+        seen = set()
+        for path in spec["files"] + spec["directories"]:
+            name = validate_rel_path(path).casefold()
+            if name in seen:
+                fail(f"Duplicate descriptor path: {name}")
+            seen.add(name)
+
+
+def target_keys(platform="combined", layout=2):
+    if platform not in TARGETS or type(layout) is not int or layout not in (1, 2):
+        fail("Unsupported target or layout")
+    validate_descriptors(CATALOG)
+    return tuple(k for k, spec in CATALOG.items()
+                 if (layout == 2 or k in COMPONENTS) and
+                 (platform == "combined" or spec["host"] == platform))
+
+
+def _unique_json(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            fail(f"Duplicate lock field: {key}")
+        result[key] = value
+    return result
+
+
+def _fields(value, expected):
+    if not isinstance(value, dict) or set(value) != set(expected):
+        fail(f"Expected exactly these lock fields: {sorted(expected)}")
+
+
+def _digest(value):
+    if not isinstance(value, str) or not re.fullmatch("[0-9a-f]{64}", value):
+        fail("Invalid SHA-256 pin")
+
+
+def validate_lock(lock):
+    _fields(lock, ("schema", "layout", "components"))
+    if (type(lock["schema"]) is not int or lock["schema"] != 1 or
+            type(lock["layout"]) is not int or lock["layout"] != 2):
+        fail("Unsupported lock schema or layout")
+    pins = lock["components"]
+    _fields(pins, target_keys())
+    artifacts = set()
+    for key, pin in pins.items():
+        spec = CATALOG[key]
+        _fields(pin, ("family", "platform", "component_id", "source_kind", "source",
+                      "payload_sha256", "distribution_sha256", "configuration",
+                      "transformations", "compatibility"))
+        for field in ("family", "platform", "component_id", "source_kind"):
+            if pin[field] != spec[field]:
+                fail(f"Identity conflict for {key}: {field}")
+        config = pin["configuration"]
+        if (not isinstance(config, str) or config not in spec["configurations"] or
+                pin["transformations"] != list(spec["configurations"][config])):
+            fail(f"Invalid configuration or transformations for {key}")
+        for field in ("payload_sha256", "distribution_sha256"):
+            _digest(pin[field])
+        if not pin["transformations"] and pin["payload_sha256"] != pin["distribution_sha256"]:
+            fail(f"Unexplained payload change for {key}")
+        src = pin["source"]
+        if spec["source_kind"] == "upstream":
+            _fields(src, ("version", "archive_sha256", "filename"))
+            _digest(src["archive_sha256"])
+            expected = "exiftool-13.66_64.zip" if spec["host"] == "windows" else "Image-ExifTool-13.66.tar.gz"
+            if src["version"] != config or src["filename"] != expected or pin["compatibility"] != "13.66":
+                fail(f"Upstream version conflict for {key}")
+            continue
+        _fields(src, ("run_id", "attempt", "artifact_id", "artifact_name", "commit",
+                      "variant", "archive_sha256"))
+        _digest(src["archive_sha256"])
+        variant = config[0] if key == "windows-imagemagick" else None
+        if (src["variant"] != variant or src["artifact_name"] != spec["artifact_name"].format(variant=variant)
+                or not isinstance(src["commit"], str) or not SHA_RE.fullmatch(src["commit"])
+                or not isinstance(src["run_id"], str) or not re.fullmatch("[1-9][0-9]*", src["run_id"])
+                or any(type(src[f]) is not int or src[f] <= 0 for f in ("attempt", "artifact_id"))
+                or src["artifact_id"] in artifacts):
+            fail(f"Invalid or ambiguous Actions identity for {key}")
+        artifacts.add(src["artifact_id"])
+        _fields(pin["compatibility"], spec["inputs"])
+        if any(not isinstance(v, str) or not SHA_RE.fullmatch(v) for v in pin["compatibility"].values()):
+            fail(f"Invalid input blob for {key}")
+    return lock
+
+
+def read_lock(repo_root, revision):
+    commit = resolve_git_commit(repo_root, revision)
+    blob = git_blob_at_revision(repo_root, commit, LOCK_PATH)
+    try:
+        raw = subprocess.check_output(["git", "cat-file", "blob", blob], cwd=repo_root)
+        return validate_lock(json.loads(raw, object_pairs_hook=_unique_json))
+    except (ValueError, subprocess.CalledProcessError) as exc:
+        fail(f"Cannot read component lock: {exc}")
+
+
+def check_lock_inputs(repo_root, commit, lock, platform):
+    for key in target_keys(platform):
+        pin = lock["components"][key]
+        if pin["source_kind"] == "actions":
+            for path, expected in pin["compatibility"].items():
+                if git_blob_at_revision(repo_root, commit, path) != expected:
+                    fail(f"Incompatible lock input for {key}: {path}")
+
+
+def baseline_files(repo_root):
+    """Return the complete historical comparison tree without consulting the checkout."""
+    pin = json.loads(Path(__file__).with_name("imagemagick-baseline.json").read_bytes(),
+                     object_pairs_hook=_unique_json)
+    root = "focuspoints.lrplugin/bin/ImageMagick"
+    if pin["root"] != root or pin["commit"] != "44f40b61ec9eaae1fb301c02ce3a849f7dd3c74c":
+        fail("Unexpected ImageMagick baseline")
+    records = subprocess.check_output(
+        ["git", "ls-tree", "-r", pin["commit"], "--", root], cwd=repo_root).decode().splitlines()
+    result = {}
+    for row in records:
+        meta, path = row.split("\t", 1)
+        mode, kind, oid = meta.split()
+        name = path.removeprefix(root + "/")
+        if kind != "blob" or "/" in name or name in result or name not in pin["files"]:
+            fail(f"Unexpected baseline member: {path}")
+        data = subprocess.check_output(["git", "cat-file", "blob", oid], cwd=repo_root)
+        if pin["files"][name] != dict(mode=mode, blob=oid, bytes=len(data),
+                                      sha256=hashlib.sha256(data).hexdigest()):
+            fail(f"Baseline mismatch: {path}")
+        result[name] = data
+    if len(result) != 16 or set(result) != set(pin["files"]) or "magick.exe" not in result:
+        fail("Incomplete historical baseline")
+    return result
+
+
+def locked_plan(lock, platform, lookup, explicit=None):
+    """lookup(key, pin) yields verified candidate pins. No foreign cache scans."""
+    if explicit:
+        fail("Explicit run IDs cannot be mixed with a component lock")
+    pins = validate_lock(lock)["components"]
+    plan = {}
+    for key in target_keys(platform):
+        pin = pins[key]
+        matches = [item for item in lookup(key, pin) if canonical_json_bytes(item) == canonical_json_bytes(pin)]
+        if len(matches) != 1:
+            fail(f"Missing or ambiguous verified component: {key}")
+        plan[CATALOG[key]["destination"]] = matches[0]
+    return plan
+
+
 def canonical_json_bytes(value) -> bytes:
     return json.dumps(value, sort_keys=True, ensure_ascii=False,
                       separators=(",", ":")).encode("utf-8")
@@ -717,6 +929,210 @@ def expected_entry_path(cache_root: Path, component: dict, run_id: str, commit: 
     return cache_root / "components" / component["cache_path"] / (run_id + "-" + commit)
 
 
+# Historical admission profile. No layout or distribution transformation here.
+IM_KEY = "windows-imagemagick"
+IM_RUN = "49613968266"
+IM_COMMIT = "a56abef3c6e5f6b27f8936c4f12742dd344ac74a"
+IM_LEAF = IM_RUN + "-" + IM_COMMIT
+IM_ROOT = Path("components/ImageMagick/windows-x86_64")
+IM_INPUTS = ("8505a93b4df5d7c038a87a28c87920d7c489ddfb", "ce70473117b3b1d141e69a911fbd4ce037693d1f")
+
+
+def build8_profile(variant):
+    if variant not in ("B", "D"):
+        fail("Expected original variant B or D")
+    data = Path(__file__).with_name("build8-evidence.json").read_bytes()
+    if im_hash(data.replace(b"\r\n", b"\n")) != "34d8e58b58b182e5de75bfbc64b4bc76b3eac23c7885eba3b4164f25c80e5cf5":
+        fail("Build 8 evidence pin mismatch")
+    return json.loads(data, object_pairs_hook=_unique_json)[variant]
+
+
+def im_hash(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def im_zip(data, expected):
+    files = {}
+    with zipfile.ZipFile(io.BytesIO(data)) as archive:
+        if len(archive.infolist()) != len(expected):
+            fail("Incorrect Build 8 member count")
+        for info in archive.infolist():
+            name = validate_windows_zip_member_name(info.orig_filename)
+            if (name != info.orig_filename or name not in expected or name in files
+                    or info.flag_bits & 1 or info.is_dir() or info.external_attr & 0x10
+                    or stat.S_IFMT(info.external_attr >> 16) not in (0, stat.S_IFREG)
+                    or not 0 < info.file_size <= 16 * 1024**2):
+                fail(f"Unexpected or unsafe Build 8 member: {name}")
+            files[name] = archive.read(info)
+    return files
+
+
+def im_signature(data):
+    # Only called after comparison with the historical file digest.
+    with tempfile.TemporaryDirectory() as temp:
+        path = Path(temp) / "vcomp140.dll"
+        path.write_bytes(data)
+        script = """
+        $ErrorActionPreference = 'Stop'
+        $s = Get-AuthenticodeSignature -LiteralPath $env:FPV_SIGNATURE_FILE
+        $v = (Get-Item -LiteralPath $env:FPV_SIGNATURE_FILE).VersionInfo.FileVersion
+        if ($s.Status -ne 'Valid') {throw $s.Status}
+        Write-Output $v
+        Write-Output $s.SignerCertificate.Subject
+        """
+        result = subprocess.run(["pwsh.exe", "-NoProfile", "-NonInteractive", "-Command", script],
+                                capture_output=True, text=True, timeout=90,
+                                env=dict(os.environ, FPV_SIGNATURE_FILE=str(path)))
+        if result.returncode:
+            fail("Authenticode check failed: " + result.stderr)
+        return result.stdout.splitlines()
+
+
+def im_validate(variant, inner, raw_manifest, logs, profile):
+    if im_hash(inner) != profile["inner"]:
+        fail("Inner distribution digest mismatch")
+    if logs.get(f"manifest-{variant}.json") != raw_manifest:
+        fail("Manifest copies disagree")
+    if {n: im_hash(b) for n, b in logs.items()} != profile["logs"]:
+        fail("Build log inventory differs from historical evidence")
+    m = json.loads(raw_manifest, object_pairs_hook=_unique_json)
+    omp = variant == "D"
+    expected = {"Run": IM_RUN, "Attempt": "1", "Commit": IM_COMMIT, "Variant": variant,
+                "Status": "Validated", "Toolset": "14.44.35207", "ArchiveBytes": len(inner),
+                "ArchiveSHA256": im_hash(inner).upper()}
+    if (any(m.get(k) != v for k, v in expected.items()) or m["OpenMP"] is not omp
+            or m["JpegSimd"] is not True or m["Jpeg"]["VerifiedSimd"] is not True
+            or m["ImageMagick"]["Version"] != "7.1.2-37" or m["Jpeg"]["Version"] != "3.1.3"
+            or "2.16.03" not in m["Nasm"]["Version"]
+            or "Delegates (built-in): jpeg" not in m["ImageMagickVersionOutput"]
+            or ("OpenMP" in m["ImageMagickVersionOutput"]) != omp
+            or m["Dependencies"]["magick.exe"] != ["KERNEL32", "USER32", "ADVAPI32"] + (["VCOMP140"] if omp else [])):
+        fail("Build 8 identity or configuration mismatch")
+    operations = logs["operations.log"].decode("utf-8-sig")
+    stages = ("Verify static JPEG SIMD", "Functional validation original",
+              "Functional validation relocated", "Performance and visual comparison",
+              "Create distribution archive")
+    if "FAILED " in operations or any("DONE " + s not in operations for s in stages):
+        fail("Incomplete Build 8 validation log")
+    names = {"windows-x86_64/" + p for p in CATALOG[IM_KEY]["files"]}
+    dll = "windows-x86_64/bin/vcomp140.dll"
+    if omp:
+        names.add(dll)
+    files = im_zip(inner, names)
+    if {n: im_hash(b) for n, b in files.items()} != profile["payload"]:
+        fail("Payload differs from P1")
+    exe = files["windows-x86_64/bin/magick.exe"]
+    if (m["ExecutableSHA256"] != im_hash(exe).upper() or m["ExecutableBytes"] != len(exe)
+            or m["DistributionBytes"] != sum(map(len, files.values()))):
+        fail("Build 8 executable or size mismatch")
+    for binary in [exe] + ([files[dll]] if omp else []):
+        offset = int.from_bytes(binary[60:64], "little")
+        if binary[:2] != b"MZ" or binary[offset:offset+6] != b"PE\x00\x00\x64\x86":
+            fail("Expected AMD64 PE")
+    runtime = m["Runtime"]
+    if omp:
+        origin = (r"C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Redist"
+                  r"\MSVC\14.44.35112\x64\Microsoft.VC143.OpenMP\vcomp140.dll")
+        if (runtime["Source"] != origin or origin not in operations
+                or runtime["Version"] != "14.44.35211.0"
+                or runtime["Bytes"] != len(files[dll]) or len(files[dll]) != 193152
+                or runtime["SHA256"] != im_hash(files[dll]).upper()
+                or len(m["LoadedRuntimePaths"]) != 2 or "Microsoft Corporation" not in runtime["Signer"]):
+            fail("OpenMP provenance mismatch")
+    elif runtime is not None or m["LoadedRuntimePaths"]:
+        fail("Unexpected B runtime")
+    return m, files
+
+
+def im_read(path):
+    if path.is_symlink() or not path.is_file() or path.stat().st_size > 16 * 1024**2:
+        fail(f"Invalid Build 8 file: {path}")
+    return path.read_bytes()
+
+
+def im_inspect(folder, variant, acquired):
+    spec = CATALOG[IM_KEY]
+    profile = build8_profile(variant)
+    name = spec["artifact_name"].format(variant=variant)
+    inner_name = name + ".zip"
+    manifest_name = f"manifest-{variant}.json"
+    expected = {name: {inner_name}, name+"-manifest": {manifest_name}, name+"-logs": set(profile["logs"])}
+    unpacked = {}
+    inventory = []
+    for pin in profile["artifacts"]:
+        key = pin["name"]
+        if key not in expected or key in unpacked:
+            fail("Ambiguous Build 8 identity")
+        raw = im_read(folder / (key + ".zip"))
+        if im_hash(raw) != pin["sha256"]:
+            fail(f"GitHub artifact digest mismatch: {key}")
+        unpacked[key] = im_zip(raw, expected[key])
+        inventory.append(dict(name=key, id=int(pin["id"]), sha256=pin["sha256"],
+                              expires_at=pin["expires_at"], bytes=len(raw)))
+    if set(unpacked) != set(expected):
+        fail("Missing Build 8 artifact")
+    inner = unpacked[name][inner_name]
+    logs = unpacked[name+"-logs"]
+    m, files = im_validate(variant, inner, unpacked[name+"-manifest"][manifest_name], logs, profile)
+    record = dict(schema_version=1, component_key=IM_KEY, component_id=spec["component_id"],
+                  repository=REPOSITORY, branch=BRANCH, workflow_path=spec["workflow_path"],
+                  workflow_run_id=IM_RUN, attempt=1, build_commit_sha=IM_COMMIT, variant=variant,
+                  artifact_name=name, artifacts=inventory, acquired_at=acquired,
+                  build_inputs=[dict(path=p, git_blob_sha=b) for p,b in zip(spec["inputs"], IM_INPUTS, strict=True)],
+                  build_manifest=m, logs=profile["logs"], signature_checked_at_import=variant=="D",
+                  payload=dict(format=spec["payload_format"], filename="original.zip", sha256=im_hash(inner),
+                               inventory=[dict(path=n, size=len(b), sha256=im_hash(b)) for n,b in sorted(files.items())]))
+    return record, inner, files
+
+
+def verify_build8(entry, variant):
+    if entry.is_symlink() or getattr(entry, "is_junction", lambda: False)():
+        fail("Linked Build 8 cache directory")
+    record = json.loads(im_read(entry/"manifest.json"), object_pairs_hook=_unique_json)
+    acquired = record["acquired_at"]
+    if dt.datetime.fromisoformat(acquired).tzinfo is None:
+        fail("Missing acquisition time zone")
+    rebuilt, inner, _ = im_inspect(entry, variant, acquired)
+    names = {"manifest.json", "original.zip"} | {p["name"]+".zip" for p in rebuilt["artifacts"]}
+    if ({p.name for p in entry.iterdir()} != names or im_read(entry/"original.zip") != inner
+            or canonical_json_bytes(record) != canonical_json_bytes(rebuilt)):
+        fail("Build 8 cache verification failed")
+    return rebuilt
+
+
+def import_build8(cache, source, variant):
+    profile = build8_profile(variant)
+    parent = cache / IM_ROOT / variant
+    if parent.resolve() != cache.resolve() / IM_ROOT / variant:
+        fail("Redirected Build 8 cache directory")
+    parent.mkdir(parents=True, exist_ok=True)
+    target = parent / IM_LEAF
+    if any(p.name.startswith(IM_RUN+"-") for p in parent.iterdir()):
+        fail(f"Build 8 variant {variant} already present or conflicting")
+    stage = create_import_staging_directory(parent, IM_RUN)
+    try:
+        for pin in profile["artifacts"]:
+            filename = pin["name"]+".zip"
+            (stage/filename).write_bytes(im_read(source/filename))
+        stamp = dt.datetime.now(dt.timezone.utc).isoformat()
+        record, inner, files = im_inspect(stage, variant, stamp)
+        if variant == "D":
+            runtime = record["build_manifest"]["Runtime"]
+            if im_signature(files["windows-x86_64/bin/vcomp140.dll"]) != [runtime["Version"], runtime["Signer"]]:
+                fail("Invalid OpenMP signature or version")
+        (stage/"original.zip").write_bytes(inner)
+        write_manifest(stage/"manifest.json", record)
+        verify_build8(stage, variant)
+        if os.path.lexists(target):
+            fail("Build 8 publication conflict")
+        os.rename(stage, target)
+    finally:
+        if stage.exists():
+            shutil.rmtree(stage)
+    verify_build8(target, variant)
+    print("Published and verified", target)
+
+
 def create_import_staging_directory(parent: Path, run_id: str) -> Path:
     # mkdir with the default mode inherits the cache parent's Windows ACL.
     # mkdtemp uses 0700, whose private ACL survives the subsequent rename.
@@ -947,6 +1363,10 @@ def compare_inventory(expected: list[dict], actual: list[dict], *, compare_modes
 
 def verify_entry(entry: Path, component: dict | None = None, expected_metadata: dict | None = None,
                  *, allow_import_staging: bool = False) -> dict:
+    if component is CATALOG[IM_KEY]:
+        if entry.name != IM_LEAF:
+            fail("Unexpected Build 8 entry name")
+        return verify_build8(entry, entry.parent.name)
     try:
         entry_stat = entry.lstat()
     except OSError as error:
@@ -1017,7 +1437,8 @@ def verify_entry(entry: Path, component: dict | None = None, expected_metadata: 
 
 
 def find_entries(cache_root: Path, component_key: str | None = None) -> tuple[list[tuple[Path, dict]], list[tuple[Path, str]]]:
-    components = [COMPONENTS[component_key]] if component_key else COMPONENTS.values()
+    components = [] if component_key == IM_KEY else (
+        [COMPONENTS[component_key]] if component_key else COMPONENTS.values())
     entries, errors = [], []
     for component in components:
         component_root = cache_root / "components" / component["cache_path"]
@@ -1027,6 +1448,21 @@ def find_entries(cache_root: Path, component_key: str | None = None) -> tuple[li
             continue
         except OSError as error:
             errors.append((component_root, str(error)))
+    if component_key in (None, IM_KEY):
+        root = cache_root / IM_ROOT
+        try:
+            if root.resolve() != cache_root.resolve() / IM_ROOT:
+                fail("Redirected Build 8 root")
+            for folder in sorted(root.iterdir()):
+                if folder.name not in ("B", "D") or folder.resolve() != folder.absolute():
+                    errors.append((folder, "Unexpected Build 8 variant directory"))
+                    continue
+                for path in sorted(folder.iterdir()):
+                    entries.append((path, CATALOG[IM_KEY]))
+        except FileNotFoundError:
+            pass
+        except (OSError, PackageError) as error:
+            errors.append((root, str(error)))
     return entries, errors
 
 
@@ -1070,6 +1506,8 @@ def command_verify(args, repo_root: Path, cache_root: Path) -> None:
     for path, component in entries:
         try:
             manifest = verify_entry(path, component)
+            if manifest.get("component_key") == IM_KEY:
+                print("Variant", manifest["variant"], path)
             print("VERIFIED {} run {} commit {}.".format(
                 manifest["component_id"], manifest["workflow_run_id"], manifest["build_commit_sha"]))
             succeeded += 1
@@ -1780,6 +2218,9 @@ def publish_without_overwrite(source: Path, destination: Path) -> None:
 
 
 def command_package(args, repo_root: Path, cache_root: Path) -> None:
+    platform = getattr(args, "platform", "combined")
+    if platform != "combined":
+        fail("Single-platform release packaging is disabled until layout 2 is qualified")
     package_time = capture_package_timestamp()
     zip_timestamp = zip_timestamp_from_local(package_time)
     source_commit = resolve_git_commit(repo_root, args.source_revision)
@@ -1790,7 +2231,8 @@ def command_package(args, repo_root: Path, cache_root: Path) -> None:
     }
     components = {}
     incompatible = []
-    for key, run_id in selected.items():
+    for key in target_keys(platform, layout=1):
+        run_id = selected[key]
         entry, manifest = select_cached_component(cache_root, key, str(run_id))
         try:
             mismatches = component_compatibility_mismatches(repo_root, source_commit, manifest)
@@ -1899,25 +2341,31 @@ def build_parser() -> argparse.ArgumentParser:
     importer.add_argument("--artifact-zip", required=True, metavar="PATH",
                           help="Original downloaded Actions artifact ZIP, before extracting it.")
 
+    build8 = subparsers.add_parser("import-build8", help="Verify and preserve original Windows ImageMagick artifacts.")
+    add_cache_arg(build8)
+    build8.add_argument("--variant", choices=("B", "D"), required=True)
+    build8.add_argument("--source", type=Path, required=True)
+
     listing = subparsers.add_parser("list", help="List and integrity-check cached components offline.")
     add_cache_arg(listing)
-    listing.add_argument("--component", choices=tuple(COMPONENTS), help="Show only this component.")
+    listing.add_argument("--component", choices=tuple(COMPONENTS) + (IM_KEY,), help="Show only this component.")
 
     verifier = subparsers.add_parser("verify", help="Recheck manifests, hashes, inventories, and tar safety offline.")
     add_cache_arg(verifier)
-    verifier.add_argument("--component", choices=tuple(COMPONENTS), help="Verify only this component; fails if absent.")
+    verifier.add_argument("--component", choices=tuple(COMPONENTS) + (IM_KEY,), help="Verify only this component; fails if absent.")
 
     compatibility = subparsers.add_parser(
         "compatibility", help="Compare cached build-input Git blobs with the local repository HEAD, offline."
     )
     add_cache_arg(compatibility)
-    compatibility.add_argument("--component", choices=tuple(COMPONENTS),
+    compatibility.add_argument("--component", choices=tuple(COMPONENTS) + (IM_KEY,),
                                 help="Check only this component; checks all entries for it.")
 
     packager = subparsers.add_parser(
         "package", help="Build and structurally validate a release ZIP entirely offline."
     )
     add_cache_arg(packager)
+    packager.add_argument("--platform", choices=TARGETS, default="combined")
     packager.add_argument("--windows-run-id", required=True, metavar="RUN_ID",
                           help="Cached Windows Focus Mask Processor workflow run ID.")
     packager.add_argument("--macos-run-id", required=True, metavar="RUN_ID",
@@ -1928,6 +2376,10 @@ def build_parser() -> argparse.ArgumentParser:
                           help="Committed Git revision used as package source (default: HEAD).")
     packager.add_argument("--output", default="Focus-Points-V4-Mask-PRE1.zip", metavar="ZIP_PATH",
                           help="Output ZIP path (default: %(default)s); must not already exist.")
+    subparsers.add_parser("verify-baseline", help="Verify pinned historical Windows ImageMagick Git blobs.")
+    check = subparsers.add_parser("check-lock", help="Validate a committed lock without importing components.")
+    check.add_argument("--source-revision", default="HEAD")
+    check.add_argument("--platform", choices=TARGETS, default="combined")
     return parser
 
 
@@ -1936,8 +2388,20 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         repo_root = repo_root_for_script()
+        if args.command == "verify-baseline":
+            print("Verified historical ImageMagick files:", len(baseline_files(repo_root)))
+            return 0
+        if args.command == "check-lock":
+            commit = resolve_git_commit(repo_root, args.source_revision)
+            lock = read_lock(repo_root, commit)
+            check_lock_inputs(repo_root, commit, lock, args.platform)
+            for key in target_keys(args.platform):
+                print(key, lock["components"][key]["configuration"])
+            return 0
         cache_root = cache_root_from_args(args.cache_dir, repo_root)
-        if args.command == "import":
+        if args.command == "import-build8":
+            import_build8(cache_root, args.source, args.variant)
+        elif args.command == "import":
             import_artifact(args, repo_root, cache_root)
         elif args.command == "list":
             command_list(args, repo_root, cache_root)

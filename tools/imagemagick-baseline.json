@@ -1,0 +1,102 @@
+{
+  "commit": "44f40b61ec9eaae1fb301c02ce3a849f7dd3c74c",
+  "root": "focuspoints.lrplugin/bin/ImageMagick",
+  "files": {
+    "ChangeLog.md": {
+      "mode": "100644",
+      "blob": "7f426c81d70dd89dd4850eec95e8021051f09a31",
+      "bytes": 744926,
+      "sha256": "8b1f60896e37902b3bb540c79883843c63b7880a2b2024785a8059865f25a803"
+    },
+    "License.txt": {
+      "mode": "100644",
+      "blob": "d3b47845079454df39fe885fa0bfc987119858f5",
+      "bytes": 12663,
+      "sha256": "5ffcbc771d4cc2827ca8c4505f6b5b61e0bc1d933e0f41a47eea16ed06db4f90"
+    },
+    "NOTICE.txt": {
+      "mode": "100644",
+      "blob": "4aed7bf4e80210803390bd82963bebebc710218a",
+      "bytes": 416198,
+      "sha256": "827da037761e49f15ca473221c6cecd6f199d21d837a6cae2d3106c1a4bee714"
+    },
+    "colors.xml": {
+      "mode": "100644",
+      "blob": "b8c89e82557b1e66aa6f80b757bdfba60dd943f9",
+      "bytes": 1411,
+      "sha256": "37b986dc355641021434859f77b5e1f30b21670c847706ee9b77418e0874dfa6"
+    },
+    "configure.xml": {
+      "mode": "100644",
+      "blob": "36d1f061d4dbbec712da591e2a70b701eb45a494",
+      "bytes": 1169,
+      "sha256": "8de561a87d587e8e3fccc022874fd72005dc97070e9cf82e92f63393fed218cc"
+    },
+    "delegates.xml": {
+      "mode": "100644",
+      "blob": "c436687827e43ce2edbf91c69f872845057bdf8c",
+      "bytes": 10004,
+      "sha256": "d6447b0e9c748690b63717d7942987f854b021761613fcb212f6148c8a63d665"
+    },
+    "english.xml": {
+      "mode": "100644",
+      "blob": "56aed5c7cac52afee5eb89a86368433a2201290e",
+      "bytes": 54306,
+      "sha256": "f1f04b5b4b710c8a0ff322e2a458f8c2e8a94d3a3509f469d9cdda36fcb180d1"
+    },
+    "locale.xml": {
+      "mode": "100644",
+      "blob": "8fc093ea6fd982dc9c1812ed365223c1a246f381",
+      "bytes": 2509,
+      "sha256": "9a22865c9ba728a88aeea2bd64d238e39886ec1a87d791353e9266a3198ab296"
+    },
+    "log.xml": {
+      "mode": "100644",
+      "blob": "427f3c5dc680c907e0abea789a1a0dc3ecc61c88",
+      "bytes": 1701,
+      "sha256": "c246daab249adda19a7754fe8769e6ef08a7d0b5c8ce4742a036593a6e47ea17"
+    },
+    "magick.exe": {
+      "mode": "100644",
+      "blob": "53cd1223aa32b67355a0b382b61eefbde870248e",
+      "bytes": 29779752,
+      "sha256": "378ae6f4d1385386cc78080b697f9bb7e38b1cbf5f08c7e243ecc30e5bcc719a"
+    },
+    "mime.xml": {
+      "mode": "100644",
+      "blob": "43305047ac10276f6c0cde4f6656dc2aef289304",
+      "bytes": 136869,
+      "sha256": "e7ca58e71b1e30cf2d18453e3fce2e266e3c85a090253f6d5a1d2ed2011b1c81"
+    },
+    "policy.xml": {
+      "mode": "100644",
+      "blob": "6e92aa2042943b06d7e192d6c41008b097186bba",
+      "bytes": 7926,
+      "sha256": "c6e509945b8f53933539883b424b93325c42ce7e5dfb132648e060224609aa54"
+    },
+    "sRGB.icc": {
+      "mode": "100644",
+      "blob": "cfbd03e1f783ff3e94e08522944718ab32cbd56d",
+      "bytes": 60960,
+      "sha256": "83174717332326ddc198d9df188a4daec27b8979ba152cebbfc470c793d0bb11"
+    },
+    "thresholds.xml": {
+      "mode": "100644",
+      "blob": "144829649b5d15eb9c71afe4505d436d03f2c3f3",
+      "bytes": 11788,
+      "sha256": "068487187c65f8ba9963ee0d73b31261cde9cd255bf879edcb093241e1c6a36b"
+    },
+    "type-ghostscript.xml": {
+      "mode": "100644",
+      "blob": "a8ec9296320eb84fb0c8cf771eb65c86888638c4",
+      "bytes": 9470,
+      "sha256": "8cdd0a89929342e438d90b4b95b4417fc90737858cefc9161f454e0f7e1435b4"
+    },
+    "type.xml": {
+      "mode": "100644",
+      "blob": "492dca5d2a6b421a7c91d176cf23ef15267f08da",
+      "bytes": 691,
+      "sha256": "ba4160241fb0fff29563b40430b24f5d993cd5f1e423f85ee99c17749901c8ad"
+    }
+  }
+}

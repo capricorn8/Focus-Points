@@ -42,13 +42,7 @@ ExifUtils.metaValueNA            = "N/A"
 ExifUtils.metaValueNone          = "(NONE)"
 
 -- Local variables -------------------------------------------------------------
-local exiftool           = LrPathUtils.child( _PLUGIN.path, "bin" )
-exiftool                 = LrPathUtils.child(exiftool, "exiftool")
-exiftool                 = LrPathUtils.child(exiftool, "exiftool")
-
-local exiftoolWindows    = LrPathUtils.child( _PLUGIN.path, "bin" )
-exiftoolWindows          = LrPathUtils.child(exiftoolWindows, "exiftool.exe")
-
+local PlatformUtils = require 'PlatformUtils'
 local exiftoolConfigFile = LrPathUtils.child( _PLUGIN.path, "ExifTool.config" )
 
 --[[----------------------------------------------------------------------------
@@ -126,12 +120,14 @@ function ExifUtils.getBinaryValue(photo, key)
   local cmd, result, rc
 
   if key then
+    local exiftool = PlatformUtils.getExifToolPath()
+    if not exiftool then return nil, -1 end
     -- Compose the command line string
     -- Unlike searching the ExifTool listing output, when asking for a specific key its name must have no blanks
     key = string.gsub(key, " ", "")
     if WIN_ENV then
       -- windows needs " around the entire command and then " around each path
-      cmd = '""' .. exiftoolWindows .. '" -u -b -' .. key .. ' "' .. path .. '" > "' .. output .. '""'
+      cmd = '""' .. exiftool .. '" -u -b -' .. key .. ' "' .. path .. '" > "' .. output .. '""'
     else
       exiftool = string.gsub(exiftool, "'", singleQuoteWrap)
       path = string.gsub(path, "'", singleQuoteWrap)
@@ -197,6 +193,9 @@ end
   Returns the command line string and the name of the output file.
 ------------------------------------------------------------------------------]]
 local function getExifCmd(targetPhoto, includeGroupNames, metadataFileName)
+  local exiftool = PlatformUtils.getExifToolPath()
+  if not exiftool then return nil, metadataFileName end
+  local configPath = exiftoolConfigFile
   local path = targetPhoto:getRawMetadata("path")
   local singleQuoteWrap = '\'"\'"\''
   local focusPointOptions = '-a -u -sort --XMP-crs:all --XMP-crss:all'
@@ -212,18 +211,18 @@ local function getExifCmd(targetPhoto, includeGroupNames, metadataFileName)
   if WIN_ENV then
     -- WIN needs " around the entire command and then " around each path
     -- Example: ""C:\Users\Joshua\Desktop\Focus Points\focuspoints.lrdevplugin\bin\exiftool.exe" -a -u -sort "C:\Users\Joshua\Desktop\DSC_4636.NEF" > "C:\Users\Joshua\Desktop\DSC_4636-metadata.txt""
---  cmd = '""' .. exiftoolWindows .. '"' .. config ..  '"' .. exiftoolConfigFile .. '"' .. options .. '"'.. path .. '" > "' .. metadataFileName .. '""'
+--  cmd = '""' .. exiftool .. '"' .. config ..  '"' .. configPath .. '"' .. options .. '"'.. path .. '" > "' .. metadataFileName .. '""'
     cmd = string.format(
       '""%s" -config "%s" %s "%s" > "%s""',
-      exiftoolWindows, exiftoolConfigFile, options, path, metadataFileName)
+      exiftool, configPath, options, path, metadataFileName)
   else
     exiftool           = string.gsub(exiftool,           "'", singleQuoteWrap)
-    exiftoolConfigFile = string.gsub(exiftoolConfigFile, "'", singleQuoteWrap)
+    configPath = string.gsub(configPath, "'", singleQuoteWrap)
     path               = string.gsub(path,               "'", singleQuoteWrap)
 --  cmd = "'".. exiftool .. "'" .. options .. "'" .. path .. "' > '" .. metadataFileName .. "'"
     cmd = string.format(
       "'%s' -config '%s' %s '%s' > '%s'",
-      exiftool, exiftoolConfigFile, options, path, metadataFileName)
+      exiftool, configPath, options, path, metadataFileName)
   end
 
   Log.logDebug("ExifUtils", "ExifTool command: " .. cmd)
@@ -245,6 +244,7 @@ function ExifUtils.readMetadata(targetPhoto, includeGroupNames)
   local metadataFileName = Utils.getTempFileName()
   ExifUtils.lastMetadataFileName = metadataFileName
   local cmd, outputFileName = getExifCmd(targetPhoto, includeGroupNames, metadataFileName)
+  if not cmd then return nil, outputFileName end
   local rc = LrTasks.execute(cmd)
 
   if rc ~= 0 then

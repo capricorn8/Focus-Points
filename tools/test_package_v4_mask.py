@@ -645,5 +645,183 @@ class WorkflowEventValidationTests(unittest.TestCase):
             self.make_client("pull_request").verify_run(component, "12345", "0" * 64)
 
 
+class InfrastructureTests(unittest.TestCase):
+    def setUp(self):
+        import json
+        self.lock = json.loads((pathlib.Path(__file__).parent / "fixtures/synthetic-layout2.json").read_bytes())
+        self.pins = self.lock["components"]
+        self.im = self.pins["windows-imagemagick"]
+
+    def test_descriptors(self):
+        import copy
+        package.validate_descriptors(package.CATALOG)
+        for field in ("destination", "source_kind", "files", "compatibility", "configurations"):
+            bad = copy.deepcopy(package.CATALOG)
+            bad["windows-exiftool"][field] = "../other"
+            with self.assertRaises(package.PackageError):
+                package.validate_descriptors(bad)
+
+    def test_invalid_lock(self):
+        import copy
+        for field, value in (("layout", 3), ("schema", True), ("schema", 2)):
+            with self.assertRaises(package.PackageError):
+                package.validate_lock(dict(self.lock, **{field:value}))
+        for field, value in (("transformations", []), ("configuration", "C"),
+                             ("platform", "macos-perl"), ("payload_sha256", "bad")):
+            bad = copy.deepcopy(self.lock)
+            bad["components"]["windows-imagemagick"][field] = value
+            with self.assertRaises(package.PackageError):
+                package.validate_lock(bad)
+        with self.assertRaises(package.PackageError):
+            package._unique_json([("layout", 2), ("layout", 2)])
+        self.pins["macos-exiftool"]["source"]["version"] = "13.69"
+        with self.assertRaises(package.PackageError):
+            package.validate_lock(self.lock)
+
+    def test_targets_and_foreign_isolation(self):
+        for target in package.TARGETS:
+            def lookup(key, pin):
+                if target != "combined" and not key.startswith(target + "-"):
+                    raise PermissionError(key)
+                return [self.pins[key]]
+            plan = package.locked_plan(self.lock, target, lookup)
+            self.assertEqual(len(plan), 6 if target == "combined" else 3)
+        self.assertEqual(len(package.target_keys(layout=1)), 3)
+        with self.assertRaises(package.PackageError):
+            package.target_keys(layout=7)
+
+    def test_missing_ambiguous_and_explicit(self):
+        for count in (0, 2):
+            with self.assertRaises(package.PackageError):
+                package.locked_plan(self.lock, "windows", lambda k,p: [p]*count)
+        with self.assertRaises(package.PackageError):
+            package.locked_plan(self.lock, "combined", None, {"windows-focusmask":"1"})
+        self.im["source"]["artifact_id"] = 1
+        with self.assertRaises(package.PackageError):
+            package.validate_lock(self.lock)
+
+    def test_same_run_different_variant(self):
+        import copy
+        other = copy.deepcopy(self.lock)
+        b = other["components"]["windows-imagemagick"]
+        b.update(configuration="B", transformations=[], distribution_sha256=b["payload_sha256"])
+        b["source"].update(variant="B", artifact_id=42, artifact_name="ImageMagick-windows-x86_64-B")
+        package.validate_lock(other)
+        with self.assertRaises(package.PackageError):
+            package.locked_plan(self.lock, "windows", lambda k,p: [other["components"][k]])
+
+    def test_committed_lock_and_input_check(self):
+        import json
+        with mock.patch.object(package, "resolve_git_commit", return_value=COMMIT), \
+                mock.patch.object(package, "git_blob_at_revision", return_value="c"*40) as blob, \
+                mock.patch.object(package.subprocess, "check_output", return_value=json.dumps(self.lock).encode()):
+            lock = package.read_lock(None, "HEAD")
+            package.check_lock_inputs(None, COMMIT, lock, "windows")
+            self.assertFalse(any("macos" in call.args[-1] for call in blob.call_args_list))
+            blob.return_value = "b"*40
+            with self.assertRaises(package.PackageError):
+                package.check_lock_inputs(None, COMMIT, lock, "macos")
+
+    def test_no_activation(self):
+        for target in ("macos","windows"):
+            with self.assertRaisesRegex(package.PackageError, "disabled"):
+                package.command_package(argparse.Namespace(platform=target), None, None)
+        plan = package.PackagePlan()
+        plan.add("bin/test", "file", 0o644)
+        with self.assertRaises(package.PackageError):
+            plan.add("bin/Test", "file", 0o644)
+
+
+class Build8Tests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.cache = pathlib.Path(temp.name).resolve()
+        source = os.environ.get("FPV_BUILD8_ORIGINALS")
+        self.source = pathlib.Path(source) if source else None
+
+    def originals(self):
+        if not self.source:
+            self.skipTest("Set FPV_BUILD8_ORIGINALS to the directory of six original GitHub ZIPs")
+        return self.source
+
+    def target(self, variant):
+        return self.cache / package.IM_ROOT / variant / package.IM_LEAF
+
+    def test_pinned_ids(self):
+        ids = [row["id"] for v in "BD" for row in package.build8_profile(v)["artifacts"]]
+        self.assertEqual(len(set(ids)), 6)
+        for v in ("D-system", "D-bundled", "C"):
+            with self.assertRaises(package.PackageError):
+                package.build8_profile(v)
+
+    def test_unsafe_duplicate_and_missing_notice(self):
+        for names in (["../x"], ["NUL"], ["a", "A"], ["magick.exe"]):
+            data = io.BytesIO()
+            with zipfile.ZipFile(data, "w") as archive:
+                for name in names:
+                    archive.writestr(name, b"fixture")
+            expected = {"magick.exe","NOTICE.txt"} if names == ["magick.exe"] else {n.lower() for n in names}
+            with self.assertRaises(package.PackageError):
+                package.im_zip(data.getvalue(), expected)
+
+    def test_digest_mismatch_and_cleanup(self):
+        for pin in package.build8_profile("B")["artifacts"]:
+            (self.cache/(pin["name"]+".zip")).write_bytes(b"corrupt")
+        with self.assertRaisesRegex(package.PackageError, "GitHub artifact digest"):
+            package.import_build8(self.cache, self.cache, "B")
+        self.assertEqual(list(self.target("B").parent.iterdir()), [])
+
+    def test_interrupted_import(self):
+        with mock.patch.object(package, "im_read", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                package.import_build8(self.cache, self.cache, "D")
+        self.assertEqual(list(self.target("D").parent.iterdir()), [])
+
+    def test_conflict(self):
+        self.target("B").mkdir(parents=True)
+        with self.assertRaisesRegex(package.PackageError, "conflicting"):
+            package.import_build8(self.cache, self.cache, "B")
+        self.assertTrue(self.target("B").exists())
+
+    def test_originals_and_offline_verification(self):
+        for v in "BD":
+            package.import_build8(self.cache, self.originals(), v)
+            with self.assertRaises(package.PackageError):
+                package.import_build8(self.cache, self.originals(), v)
+        with mock.patch.object(package, "im_signature", side_effect=AssertionError), \
+                mock.patch.object(package, "GitHubClient", side_effect=AssertionError):
+            package.command_verify(argparse.Namespace(component=package.IM_KEY), None, self.cache)
+        entry = self.target("D")
+        (entry/"original.zip").write_bytes(b"tamper")
+        with self.assertRaises(package.PackageError):
+            package.verify_build8(entry, "D")
+
+    def test_inner_digest_manifest_and_logs(self):
+        source = self.originals()
+        name = "ImageMagick-windows-x86_64-B"
+        with zipfile.ZipFile(source/(name+".zip")) as z:
+            inner = z.read(name+".zip")
+        with zipfile.ZipFile(source/(name+"-logs.zip")) as z:
+            logs = {n:z.read(n) for n in z.namelist()}
+        manifest = logs["manifest-B.json"]
+        profile = package.build8_profile("B")
+        for changed, raw, evidence in [(inner+b"x", manifest, logs), (inner, b"{}", logs),
+                                      (inner, manifest, dict(logs, extra=b"x"))]:
+            with self.assertRaises(package.PackageError):
+                package.im_validate("B", changed, raw, evidence, profile)
+        with self.assertRaises(package.PackageError):
+            package.im_validate("D", inner, manifest, logs, profile)
+        with mock.patch.dict(package.CATALOG[package.IM_KEY], files=("bin/magick.exe",)):
+            with self.assertRaises(package.PackageError):
+                package.im_validate("B", inner, manifest, logs, profile)
+
+    def test_failed_authenticode(self):
+        with mock.patch.object(package, "im_signature", return_value=["invalid"]):
+            with self.assertRaises(package.PackageError):
+                package.import_build8(self.cache, self.originals(), "D")
+        self.assertFalse(self.target("D").exists())
+
+
 if __name__ == "__main__":
     unittest.main()

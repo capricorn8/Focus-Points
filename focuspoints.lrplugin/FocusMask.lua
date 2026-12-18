@@ -234,13 +234,8 @@ local function readJpegDimensionsWithExifTool(fileName, session)
   local outputFileName = LrPathUtils.child(tempPath,
     "focusmask-dimensions-" .. LrUUID.generateUUID() .. ".txt")
   if session then addSessionResource(session, outputFileName) end
-  local exifTool = LrPathUtils.child(_PLUGIN.path, "bin")
-  if WIN_ENV then
-    exifTool = LrPathUtils.child(exifTool, "exiftool.exe")
-  else
-    exifTool = LrPathUtils.child(exifTool, "exiftool")
-    exifTool = LrPathUtils.child(exifTool, "exiftool")
-  end
+  local exifTool, reason = PlatformUtils.getExifToolPath()
+  if not exifTool then error(reason) end
 
   local command
   if WIN_ENV then

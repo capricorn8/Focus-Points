@@ -55,6 +55,43 @@ local function componentExists(path)
   return exists
 end
 
+-- This source revision selects one layout. Never probe the other layout.
+local activeLayout = 1
+local processorPaths = {
+  windows = 'FocusMaskProcessor/windows-x86_64/FocusMaskProcessor.exe',
+  macos = 'FocusMaskProcessor/macos-arm64/FocusMaskProcessor',
+}
+local layouts = {
+  [1] = {
+    exiftool = { windows = 'exiftool.exe', macos = 'exiftool/exiftool' },
+    imagemagick = { windows = 'ImageMagick/magick.exe', macos = 'ImageMagick/macos-arm64/bin/magick' },
+    processor = processorPaths,
+  },
+  [2] = {
+    exiftool = { windows = 'ExifTool/windows-x86_64/exiftool.exe', macos = 'ExifTool/macos-perl/exiftool' },
+    imagemagick = { windows = 'ImageMagick/windows-x86_64/bin/magick.exe', macos = 'ImageMagick/macos-arm64/bin/magick' },
+    processor = processorPaths,
+  },
+}
+
+function PlatformUtils.componentPath(component, layout)
+  local paths = assert(layouts[layout or activeLayout], 'Unsupported component layout')
+  local host = WIN_ENV and 'windows' or MAC_ENV and 'macos'
+  local relative = assert(paths[component] and paths[component][host], 'Unsupported host or component')
+  local path = LrPathUtils.child(_PLUGIN.path, 'bin')
+  for part in relative:gmatch('[^/]+') do path = LrPathUtils.child(path, part) end
+  return path
+end
+
+-- Perl is independent of native ARM64 availability, including on Intel Macs.
+function PlatformUtils.getExifToolPath()
+  local path = PlatformUtils.componentPath('exiftool')
+  if LrFileUtils.exists(path) == 'file' then return path end
+  local reason = 'Bundled ExifTool is missing: ' .. path
+  Log.logError('Platform', reason)
+  return nil, reason
+end
+
 local function trim(value)
   return (string.gsub(value or '', '^%s*(.-)%s*$', '%1'))
 end
@@ -280,17 +317,8 @@ function PlatformUtils.getFocusMaskAvailability()
     return focusMaskAvailability[1], focusMaskAvailability[2]
   end
 
-  local processorRoot = LrPathUtils.child(_PLUGIN.path, 'bin')
-  processorRoot = LrPathUtils.child(processorRoot, 'FocusMaskProcessor')
+  local bundledProcessor = PlatformUtils.componentPath('processor')
   local scriptPath = LrPathUtils.child(_PLUGIN.path, 'FocusMaskResize.py')
-  local bundledProcessor
-  if WIN_ENV then
-    bundledProcessor = LrPathUtils.child(processorRoot, 'windows-x86_64')
-    bundledProcessor = LrPathUtils.child(bundledProcessor, 'FocusMaskProcessor.exe')
-  else
-    bundledProcessor = LrPathUtils.child(processorRoot, 'macos-arm64')
-    bundledProcessor = LrPathUtils.child(bundledProcessor, 'FocusMaskProcessor')
-  end
 
   if componentExists(bundledProcessor) then
     focusMaskAvailability = { true, nil,
@@ -299,17 +327,15 @@ function PlatformUtils.getFocusMaskAvailability()
     return focusMaskAvailability[1], focusMaskAvailability[2], focusMaskAvailability[3]
   end
 
-  -- Windows has historically fallen back to Python when the bundled processor
-  -- is absent. On macOS keep that path available for .lrdevplugin development,
-  -- but do not make a release install depend on a system Python installation.
-  local allowPythonFallback = WIN_ENV or GlobalDefs.DEBUG
+  -- GlobalDefs.DEBUG is true only for the .lrdevplugin suffix.
+  local allowPythonFallback = GlobalDefs.DEBUG
   if allowPythonFallback and componentExists(scriptPath) then
     focusMaskAvailability = { true, nil, { kind = 'python', path = scriptPath } }
     Log.logInfo('Platform', 'Focus Mask availability: available (Python fallback).')
     return focusMaskAvailability[1], focusMaskAvailability[2], focusMaskAvailability[3]
   end
 
-  focusMaskAvailability = { false, 'Focus Mask processor is missing.' }
+  focusMaskAvailability = { false, 'Focus Mask processor is missing: ' .. bundledProcessor }
   Log.logInfo('Platform', 'Focus Mask availability: unavailable (' ..
     focusMaskAvailability[2] .. ')')
   return focusMaskAvailability[1], focusMaskAvailability[2]
@@ -341,22 +367,7 @@ function PlatformUtils.getImageMagickAvailability()
     return imageMagickAvailability[1], imageMagickAvailability[2]
   end
 
-  local imageMagickRoot = LrPathUtils.child(_PLUGIN.path, 'bin')
-  imageMagickRoot = LrPathUtils.child(imageMagickRoot, 'ImageMagick')
-  local executable
-  if WIN_ENV then
-    executable = LrPathUtils.child(imageMagickRoot, 'magick.exe')
-  elseif MAC_ENV then
-    executable = LrPathUtils.child(imageMagickRoot, 'macos-arm64')
-    executable = LrPathUtils.child(executable, 'bin')
-    executable = LrPathUtils.child(executable, 'magick')
-  else
-    imageMagickAvailability = { false,
-      'ImageMagick is unavailable on this platform.' }
-    Log.logInfo('Platform', 'ImageMagick availability: unavailable (' ..
-      imageMagickAvailability[2] .. ')')
-    return imageMagickAvailability[1], imageMagickAvailability[2]
-  end
+  local executable = PlatformUtils.componentPath('imagemagick')
 
   if componentExists(executable) then
     imageMagickAvailability = { true, nil, executable }
@@ -365,7 +376,7 @@ function PlatformUtils.getImageMagickAvailability()
       imageMagickAvailability[3]
   end
 
-  imageMagickAvailability = { false, 'Bundled ImageMagick is missing.' }
+  imageMagickAvailability = { false, 'Bundled ImageMagick is missing: ' .. executable }
   Log.logInfo('Platform', 'ImageMagick availability: unavailable (' ..
     imageMagickAvailability[2] .. ')')
   return imageMagickAvailability[1], imageMagickAvailability[2]

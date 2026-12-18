@@ -1,0 +1,119 @@
+{
+  "B": {
+    "artifacts": [
+      {
+        "expired": "false",
+        "expires_at": "2026-12-29T18:25:16Z",
+        "id": "16914248891",
+        "name": "ImageMagick-windows-x86_64-B",
+        "sha256": "58996c604bf831797ef3d7845b0ac16ab11032adc9ef94349e7b360dadfb4655"
+      },
+      {
+        "expired": "false",
+        "expires_at": "2026-12-29T18:25:17Z",
+        "id": "16913959176",
+        "name": "ImageMagick-windows-x86_64-B-manifest",
+        "sha256": "88ccc5f0a475c473135171c2643477e4f3d104c4f6381c7d6e63a5c4d3baf9f9"
+      },
+      {
+        "expired": "false",
+        "expires_at": "2026-12-29T18:25:18Z",
+        "id": "16913534475",
+        "name": "ImageMagick-windows-x86_64-B-logs",
+        "sha256": "efe15139644b3eef9d6aa7952ee95f4225427e8e044b4a8d73d706a1b8414732"
+      }
+    ],
+    "inner": "c1dae3594c18f0aecec3d305945e2e42e1377047d140ce627396b32607e49519",
+    "logs": {
+      "baseline-delegates.txt": "2530930f19153e6a8f774a0756f5c9b017edb960b5a3f44d84b96d51b75493f9",
+      "baseline-formats.txt": "0adb80d7172766ce1e56880122495b5b2d0a140c025d80e209b4620a119306ba",
+      "baseline-version.txt": "6827692ff6174b3e76f54df37ad4680acab5c26ee0a9c9c47029ab82b2a30095",
+      "benchmark.csv": "fe96c4cfb972778643bf6528cb7b9aa2f20f29628a664be8ea45c3b9f130f0e6",
+      "build.log": "dea711771be379edea0271909669b588c6f55b0eb4ad786efcf145dc3b3ffbdc",
+      "configure-runtime.txt": "2f60ccabc79c71e1bb45a26fe52aeee7ecdeb03a0948873f1f24a5951edf5ba7",
+      "delegates.txt": "97f06afb784e8aa3a8f1733d4148b52e56fb171ff6b25602781bfd9231349b32",
+      "formats.txt": "472610e7458e3e76bc3f950ac800fa160df774e1f11371838f589a01a94caffe",
+      "manifest-B.json": "0aedd24dc08219c78a5a3db9df3a00894b75c15ce346599d7f95e6ceaa116080",
+      "native-process.log": "1f807f6ea39af3bba237bd5f072160e7668af4bd1a3df73d0331564e17ffac7f",
+      "operations.log": "31a1d285218e23dd57d456443b8a6f7b01ebfce233f1b80bb6427fc0f83e5e0d",
+      "visual-comparison-rmse.txt": "e6e8cf12adb38a8b31e7785b4309ae3556d68af23736b0ee7ee71f15a369a858"
+    },
+    "payload": {
+      "windows-x86_64/LICENSE-ImageMagick.md": "e06d48cd8a0df49ee4b9c7a01aff4b376c09ea7805d7f2e691646178d3373a7e",
+      "windows-x86_64/LICENSE-libjpeg-turbo.md": "2189dc45a8fe96204069f8124caa53a148dfdc193f50f584c6ca7849a6072872",
+      "windows-x86_64/NOTICE.txt": "ae90c9ab4f0df6e27ee2bd2ac7b18ff6d733caaf5c2da9412852434c3c8ed796",
+      "windows-x86_64/README.ijg": "75815e3bf6484201a3c3d17a1bbf10f2e8e3237f84df10a2357ea896db2a81d6",
+      "windows-x86_64/bin/colors.xml": "df4296cef99a22b5f64eff137b5201ff0394c7805bf3105d5f97f65336867997",
+      "windows-x86_64/bin/configure.xml": "4e160cffac38e902781780c53241f8bbd73e41292c99e2a2f8321f7a0f27cf1c",
+      "windows-x86_64/bin/delegates.xml": "1f793d107780bdf0067a9b1182c9d3654ef2011a6fd5d9bd9d6532dc4114ed2b",
+      "windows-x86_64/bin/english.xml": "c1619fdc791727a78fe25da9366c4229f4de8b74f8df04fb9db4a44516b31d41",
+      "windows-x86_64/bin/locale.xml": "19e304240f405eb7a101965de57c7135ea4d674382511ec07875666466cc52c4",
+      "windows-x86_64/bin/log.xml": "d119b3cb996120ea9e3215e0bac7a54a702b858b5662acc67945ac2f35f66872",
+      "windows-x86_64/bin/magick.exe": "449438ae757b933e8e50a858f81464aaa54271f2f658dae13f209b641dcb8612",
+      "windows-x86_64/bin/mime.xml": "39b3cf4f5b64ab6807aae6b0861c12d611f3dc8ed54df676b1bf469563df6fb7",
+      "windows-x86_64/bin/policy.xml": "e7c843c64409d858e09ec54cba31c78a50730e867e9c6c8610463b03a9008431",
+      "windows-x86_64/bin/sRGB.icc": "83174717332326ddc198d9df188a4daec27b8979ba152cebbfc470c793d0bb11",
+      "windows-x86_64/bin/thresholds.xml": "9a1c096ad1955bf83a84424ba4a1f351ee640e6ba942eab5cdc633c0e3362f06",
+      "windows-x86_64/bin/type.xml": "1eb2428e494c98c78f2810f2b638f4619012a6ed17ff8d063aafbc73f4337ec3"
+    }
+  },
+  "D": {
+    "artifacts": [
+      {
+        "expired": "false",
+        "expires_at": "2026-12-29T18:26:07Z",
+        "id": "16913689441",
+        "name": "ImageMagick-windows-x86_64-D",
+        "sha256": "4f9e615aeda1bb6b0d51cc3ea21c6827d3e79cc8846cbba9df491b4ce7666df7"
+      },
+      {
+        "expired": "false",
+        "expires_at": "2026-12-29T18:26:08Z",
+        "id": "16914264032",
+        "name": "ImageMagick-windows-x86_64-D-manifest",
+        "sha256": "7309cc22afaeca8f557e8a874ac6dd05b92649e9e638ac5fa7d31960a67d8589"
+      },
+      {
+        "expired": "false",
+        "expires_at": "2026-12-29T18:26:09Z",
+        "id": "16914513623",
+        "name": "ImageMagick-windows-x86_64-D-logs",
+        "sha256": "e26e707a72c6dbe30f561cb3e8b3e7f1f3305dddef0892bbc3a196659b51cc24"
+      }
+    ],
+    "inner": "0fe647f4cf98bc4c64ca8b52dfadcefcb008ef5b7acfdd889c25dc54f3dabc3d",
+    "logs": {
+      "baseline-delegates.txt": "2530930f19153e6a8f774a0756f5c9b017edb960b5a3f44d84b96d51b75493f9",
+      "baseline-formats.txt": "0adb80d7172766ce1e56880122495b5b2d0a140c025d80e209b4620a119306ba",
+      "baseline-version.txt": "6827692ff6174b3e76f54df37ad4680acab5c26ee0a9c9c47029ab82b2a30095",
+      "benchmark.csv": "bb185b30488b80682e0413d26701bdd89e1ceb4b4e9c205f15d9624d994ea87f",
+      "build.log": "239974f86b61f023fd0099558bd38a8c19ca7ee9079c8df566949d2e6b0937ad",
+      "configure-runtime.txt": "629197a745454df74a91301be27f0613f417bceb78072a5c2c462f91321eb436",
+      "delegates.txt": "80a966a0c1a8c613a55fa595cb64c020e39db30869cfb49174891516b5b48ffa",
+      "formats.txt": "472610e7458e3e76bc3f950ac800fa160df774e1f11371838f589a01a94caffe",
+      "manifest-D.json": "9279f0cdf0cdf3055a57007dd70fa37accf60464e7fcae12d465739aea0a5b91",
+      "native-process.log": "a7a6bf20cb22e3122b857fdbf2f0993b0969f217f162a789064ef8c7e1071de2",
+      "operations.log": "745cbcc39c0974d69ada1ec959259bf6c33829d4af972a28e9a0467abba721aa",
+      "visual-comparison-rmse.txt": "e6e8cf12adb38a8b31e7785b4309ae3556d68af23736b0ee7ee71f15a369a858"
+    },
+    "payload": {
+      "windows-x86_64/LICENSE-ImageMagick.md": "e06d48cd8a0df49ee4b9c7a01aff4b376c09ea7805d7f2e691646178d3373a7e",
+      "windows-x86_64/LICENSE-libjpeg-turbo.md": "2189dc45a8fe96204069f8124caa53a148dfdc193f50f584c6ca7849a6072872",
+      "windows-x86_64/NOTICE.txt": "ae90c9ab4f0df6e27ee2bd2ac7b18ff6d733caaf5c2da9412852434c3c8ed796",
+      "windows-x86_64/README.ijg": "75815e3bf6484201a3c3d17a1bbf10f2e8e3237f84df10a2357ea896db2a81d6",
+      "windows-x86_64/bin/colors.xml": "df4296cef99a22b5f64eff137b5201ff0394c7805bf3105d5f97f65336867997",
+      "windows-x86_64/bin/configure.xml": "4e160cffac38e902781780c53241f8bbd73e41292c99e2a2f8321f7a0f27cf1c",
+      "windows-x86_64/bin/delegates.xml": "1f793d107780bdf0067a9b1182c9d3654ef2011a6fd5d9bd9d6532dc4114ed2b",
+      "windows-x86_64/bin/english.xml": "c1619fdc791727a78fe25da9366c4229f4de8b74f8df04fb9db4a44516b31d41",
+      "windows-x86_64/bin/locale.xml": "19e304240f405eb7a101965de57c7135ea4d674382511ec07875666466cc52c4",
+      "windows-x86_64/bin/log.xml": "d119b3cb996120ea9e3215e0bac7a54a702b858b5662acc67945ac2f35f66872",
+      "windows-x86_64/bin/magick.exe": "3ed22965a062c7be2dbe245f91dc58206a27d3141e7e8a5e25e7dfacd5be5558",
+      "windows-x86_64/bin/mime.xml": "39b3cf4f5b64ab6807aae6b0861c12d611f3dc8ed54df676b1bf469563df6fb7",
+      "windows-x86_64/bin/policy.xml": "e7c843c64409d858e09ec54cba31c78a50730e867e9c6c8610463b03a9008431",
+      "windows-x86_64/bin/sRGB.icc": "83174717332326ddc198d9df188a4daec27b8979ba152cebbfc470c793d0bb11",
+      "windows-x86_64/bin/thresholds.xml": "9a1c096ad1955bf83a84424ba4a1f351ee640e6ba942eab5cdc633c0e3362f06",
+      "windows-x86_64/bin/type.xml": "1eb2428e494c98c78f2810f2b638f4619012a6ed17ff8d063aafbc73f4337ec3",
+      "windows-x86_64/bin/vcomp140.dll": "55aba23cdcd6484fbb06f4155b8ca75adfce7a881f10afd0c49457165e677164"
+    }
+  }
+}
