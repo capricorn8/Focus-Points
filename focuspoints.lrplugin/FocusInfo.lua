@@ -453,14 +453,15 @@ end
 
 --[[----------------------------------------------------------------------------
   private table
-  pluginStatus()
+  pluginStatus(status)
 
   Returns a view container with specific information if
+  - ImageMagick is unavailable or automatic Direct View fallback is active
   - errors or warnings have been encountered
   - a log file has been created using a user-defined level other than 'AUTO' or 'NONE'
   - an update of the plugin is available
 ------------------------------------------------------------------------------]]
-local function pluginStatus()
+local function pluginStatus(status)
   local f = LrView.osFactory()
   local prefs = LrPrefs.prefsForPlugin( nil )
 
@@ -493,9 +494,9 @@ local function pluginStatus()
 
   -- Compose status message
   local statusMsg
-  if Log.errorsEncountered then
+  if status or Log.errorsEncountered then
     statusMsg = f:static_text {
-                  title = "Errors encountered", text_color=LrColor("red"), font="<system>",
+                  title = status or "Errors encountered", text_color=LrColor("red"), font="<system>",
                   mouse_down = function() return true end, mouse_up = function() return true end }
   elseif Log.warningsEncountered then
     statusMsg = f:static_text {
@@ -706,7 +707,7 @@ function FocusInfo.createInfoView(photo, props, metadata, funcGetImageInfo, func
       },
       f:spacer { height = 20 },
       f:spacer { fill_vertical = 100 },
-      pluginStatus(),
+      pluginStatus(props.imageMagickStatus),
   }
   return infoView
 end

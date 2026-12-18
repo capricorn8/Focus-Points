@@ -358,16 +358,16 @@ local function showFocusPoint()
     -- before these controls and shortcuts are enabled.
     local imageMagickAvailable, imageMagickUnavailableReason =
       PlatformUtils.getImageMagickAvailability()
+    local photoFallbackStatus = "Direct View fallback"
+    local imageMagickUnavailable = imageMagickAvailable == false
     imageMagickAvailable = imageMagickAvailable == true
-    local imageMagickTooltip = imageMagickAvailable and "" or
-      (imageMagickUnavailableReason or "ImageMagick is unavailable.")
     local requestedMode = prefs.displayMode
     local displayModeAvailable, displayModeReason =
       FocusPointPrefs.NormalizeDisplayMode(prefs)
     if MAC_ENV then
       Log.logDebug("Display", string.format("Requested=%s normalized=%s reason=%s",
         tostring(FocusPointPrefs.displayModeName[requestedMode] or requestedMode),
-        tostring(FocusPointPrefs.displayModeName[prefs.displayMode]),
+        tostring(FocusPointPrefs.displayModeName[displayModeAvailable and prefs.displayMode or FocusPointPrefs.displayModeDirect]),
         tostring(displayModeReason or "none")))
     end
     if not displayModeAvailable then
@@ -391,7 +391,7 @@ local function showFocusPoint()
     -- must switch to loupe view because only in this view previews will be rendered
     -- perform module switch as early as possible to give Library time to create a preview if none exists
     if WIN_ENV and LrC
-    and prefs.displayMode == FocusPointPrefs.displayModePreview
+    and imageMagickAvailable and prefs.displayMode == FocusPointPrefs.displayModePreview
     and not prefs.secondScreenMode then
       LrApplicationView = import 'LrApplicationView'
       local moduleName = LrApplicationView.getCurrentModuleName()
@@ -438,7 +438,7 @@ local function showFocusPoint()
 
     -- Switch between display modes
     local lastDisplayMode = prefs.displayMode
-    local activeModeSelector
+    local activeModeSelector, fallbackMode
 
     local function traceMode(message)
       if MAC_ENV and (prefs.loggingLevel == "DEBUG" or prefs.loggingLevel == "FULL") then
@@ -450,8 +450,7 @@ local function showFocusPoint()
     local function displayModeAction(view)
       if prefs.displayMode ~= FocusPointPrefs.displayModeDirect
       and not imageMagickAvailable then
-        prefs.displayMode = FocusPointPrefs.displayModeDirect
-        lastDisplayMode = FocusPointPrefs.displayModeDirect
+        -- The configured mode remains available after reload.
         Log.logWarn("Display", imageMagickUnavailableReason or
           "ImageMagick is unavailable; using Direct View.")
         return
@@ -465,13 +464,12 @@ local function showFocusPoint()
       closeDialog(view, "refresh")
     end
 
-    -- On macOS observe the committed selection, independent of the order of
-    -- native button actions and binding writes. Keyboard shortcuts write prefs
-    -- directly, so they cannot trigger a second refresh via this observer.
-    if MAC_ENV then
+    -- During fallback the selector shows Direct without writing it to prefs.
+    -- Observe only a committed user selection on the temporary property model.
+    do
       props:addObserver("displayMode", function(_, _, mode)
         local selector = activeModeSelector
-        if not selector then return end
+        if not selector or (fallbackMode and mode == fallbackMode) then return end
         traceMode("Radio observer value=" .. tostring(mode))
         if mode ~= FocusPointPrefs.displayModeDirect and
             mode ~= FocusPointPrefs.displayModePreview and
@@ -479,6 +477,7 @@ local function showFocusPoint()
           traceMode("Ignoring invalid radio value")
           return
         end
+        if mode ~= FocusPointPrefs.displayModeDirect and not imageMagickAvailable then return end
         prefs.displayMode = mode
         displayModeAction(selector)
       end)
@@ -771,9 +770,10 @@ local function showFocusPoint()
       local f = LrView.osFactory()
       local bind = LrView.bind
       local model, action = prefs, displayModeAction
-      if MAC_ENV then
+      if MAC_ENV or fallbackMode then
+        activeModeSelector = nil
         model, action = props, nil
-        model.displayMode = prefs.displayMode
+        model.displayMode = fallbackMode or prefs.displayMode
         traceMode("Building selector mode=" .. tostring(model.displayMode) ..
           " Preview/Export enabled=" .. tostring(imageMagickAvailable))
       end
@@ -828,7 +828,7 @@ local function showFocusPoint()
           value = modeBinding(FocusPointPrefs.displayModePreview),
           checked_value = FocusPointPrefs.displayModePreview,
           enabled = imageMagickAvailable,
-          tooltip = imageMagickTooltip,
+          tooltip = imageMagickAvailable and "" or "ImageMagick unavailable",
           action = action
         },
 
@@ -844,11 +844,15 @@ local function showFocusPoint()
           value = modeBinding(FocusPointPrefs.displayModeExport),
           checked_value = FocusPointPrefs.displayModeExport,
           enabled = imageMagickAvailable,
-          tooltip = imageMagickTooltip,
+          tooltip = imageMagickAvailable and "" or "ImageMagick unavailable",
           action = action
         },
       }
-      if not MAC_ENV then return f:row(controls) end
+      if not MAC_ENV then
+        local row = f:row(controls)
+        if fallbackMode then activeModeSelector = row end
+        return row
+      end
       -- LrView:radio_button recommends a horizontal view for groups of
       -- more than two on macOS, where native linking can bypass bindings.
       controls.place = "horizontal"
@@ -1605,7 +1609,8 @@ local function showFocusPoint()
     repeat
       -- Get logging ready for next photo
       Log.logInfo("FocusPoint", string.rep("=", 79))
-      Log.resetErrorsWarnings()
+      -- Keep the previous diagnostics visible through photo fallback recovery.
+      if props.imageMagickStatus ~= photoFallbackStatus then Log.resetErrorsWarnings() end
 
       -- Start timer to measure the time taken to create the dialog
       startTimer = LrDate.currentTime()
@@ -1649,13 +1654,23 @@ local function showFocusPoint()
 
             if metadata then
 
-              photoView, markerSource = rendererTable.createPhotoView(targetPhoto, photoW, photoH, metadata)
+              local failure
+              photoView, markerSource, failure = rendererTable.createPhotoView(targetPhoto, photoW, photoH, metadata)
               if activePhotoChanged() then
                 rendererTable.cleanup()
                 userResponse = "refresh"
                 break
               end
 
+              fallbackMode = failure and FocusPointPrefs.displayModeDirect or nil
+              lastDisplayMode = fallbackMode or prefs.displayMode
+              if failure then
+                local available = PlatformUtils.getImageMagickAvailability()
+                imageMagickAvailable = available == true
+                imageMagickUnavailable = available == false
+              end
+              props.imageMagickStatus = imageMagickUnavailable and "ImageMagick unavailable"
+                or (failure and photoFallbackStatus or nil)
               infoView = rendererTable.createInfoView(targetPhoto, props, metadata)
               if not (photoView and infoView) then
                 errorMsg = "Internal error: Unable to create main window"
@@ -1755,7 +1770,7 @@ local function showFocusPoint()
       end
 
       -- Clean log for next photo if in AUTO mode
-      if not exitPlugin and prefs.loggingLevel == "AUTO" then
+      if not exitPlugin and prefs.loggingLevel == "AUTO" and props.imageMagickStatus ~= photoFallbackStatus then
         Log.initialize()
         PlatformUtils.logCachedAvailability()
         logAppInfo()

@@ -125,9 +125,8 @@ local function inspectJpeg(stage, path)
     Log.logDebug("Mogrify", string.format("%s path=%s exists=%s bytes=%s JPEG=%sx%s",
       stage, path, tostring(exists), bytes and tostring(#bytes) or "unknown",
       tostring(w or "?"), tostring(h or "?")))
-    return bytes
   end)
-  if ok then return data end
+  if ok then return end
   Log.logDebug("Mogrify", stage .. " inspection failed for " .. path .. ": " .. tostring(data))
 end
 
@@ -186,6 +185,7 @@ end
 ------------------------------------------------------------------------------]]
 local function createMagickScript(photo, params)
   local scriptName = Utils.getTempFileName()
+  if not scriptName then return nil, "No temporary script path" end
   local imageFileName = tempFileName
   if not imageFileName then
     return nil, "No temporary image path is available for the ImageMagick script."
@@ -207,35 +207,95 @@ local function createMagickScript(photo, params)
     local message = 'Unable to create ImageMagick script ' .. scriptName ..
       ': ' .. tostring(errorText)
     Log.logError('Mogrify', message)
-    return nil, message
+    return nil, message, scriptName
   end
   return scriptName
 end
 
---[[----------------------------------------------------------------------------
-  private void
-  mogrifyExecute(table photo, string params, boolean script)
+local function validateJpeg(path)
+  local file, openError = io.open(path, "rb")
+  if not file then return nil, openError or "Cannot open image" end
+  local ok, err = pcall(function()
+    local size = assert(file:seek("end"))
+    assert(size > 0, "Empty image")
+    local function readAt(offset, count)
+      assert(file:seek("set", offset))
+      return assert(file:read(count))
+    end
+    local head = readAt(0, 4096)
+    assert(head:sub(1,2) == "\255\216" and readAt(size - 2, 2) == "\255\217", "Invalid JPEG boundaries")
+    -- Walk only header segments. Skip arbitrary-size EXIF and ICC data.
+    local offset, frame = 2, false
+    for index = 1, 512 do
+      assert(offset + 4 < size, "Truncated JPEG header")
+      local segment = offset + 10 <= #head and head:sub(offset + 1, offset + 10)
+        or readAt(offset, 10)
+      local prefix, marker, hi, lo = segment:byte(1,4)
+      assert(prefix == 255, "Invalid JPEG marker")
+      if marker == 255 then
+        offset = offset + 1
+      else
+        local length = hi * 256 + lo
+        assert(length >= 2 and offset + 2 + length < size - 2, "Invalid JPEG segment")
+        if marker == 218 then
+          assert(frame and length >= 8, "Missing JPEG frame or scan")
+          break
+        elseif marker >= 192 and marker <= 195 then
+          assert(length >= 11 and segment:sub(6,7) ~= "\0\0"
+            and segment:sub(8,9) ~= "\0\0", "Invalid JPEG dimensions")
+          frame = true
+        end
+        offset = offset + length + 2
+      end
+      assert(index < 512, "Excessive JPEG header")
+    end
+  end)
+  file:close()
+  if not ok then return nil, tostring(err) end
+  return true
+end
 
-  Execute Mogrify with 'params' on 'imageFileName'.
-  'params' are passed in a script to  avoid exceeding the maximum command line length
-  when performing drawing operations involving a large number of points.
-  In case Mogrify reports an error (return code ~= 0) an error message is
-  issued and the the processing of the current photo is stopped.
-  Returns true on success and false on failure.
-------------------------------------------------------------------------------]]
+local function renderFailure(stage, detail, script, code)
+  local executable = PlatformUtils.componentPath("imagemagick")
+  local function exists(path)
+    if not path then return "none" end
+    local ok, value = LrTasks.pcall(LrFileUtils.exists, path)
+    if not ok then return "unknown" end
+    return value or "missing"
+  end
+  local exeState = exists(executable)
+  -- Only unambiguous Windows loader statuses warrant a session decision.
+  -- Generic shell errors, including exit 1, provide no such evidence.
+  local status = WIN_ENV and type(code) == "number" and code % 4294967296
+  local loader = status == 0xC0000135 or status == 0xC0000139 or status == 0xC000007B
+  local reason
+  if exeState == "missing" or exeState == "directory" then
+    reason = "ImageMagick is missing. Reinstall the plugin and reload it."
+  elseif loader then
+    reason = "Windows could not load ImageMagick. Install or repair the latest Visual C++ x64 Redistributable from Microsoft, then reload the plugin."
+  end
+  if reason then PlatformUtils.disableImageMagick(reason) end
+  local available, unavailable = PlatformUtils.getImageMagickAvailability()
+  local component = available == false
+  local mode = LrPrefs.prefsForPlugin(nil).displayMode
+  Log.logError("Mogrify", string.format(
+    "Render failed: stage=%s configured=%s fallback=Direct scope=%s available=%s exe=%s (%s) input/output=%s (%s) script=%s (%s) exit=%s detail=%s",
+    stage, tostring(FocusPointPrefs.displayModeName[mode]), component and "session" or "photo",
+    tostring(available), executable, exeState, tostring(tempFileName), exists(tempFileName),
+    tostring(script), exists(script), tostring(code), tostring(detail)))
+  return false, { stage = stage, component = component, reason = reason or unavailable or detail }
+end
+
 local function mogrifyExecute(photo, params)
   local available, unavailableReason, mogrifyPath =
     PlatformUtils.getImageMagickAvailability()
   if available ~= true then
-    Log.logError("Mogrify", unavailableReason or
-      "ImageMagick platform compatibility has not been determined.")
-    return false
+    return renderFailure("availability", unavailableReason)
   end
 
-  local scriptName, scriptError = createMagickScript(photo, params)
+  local scriptName, scriptError, failedPath = createMagickScript(photo, params)
   if not scriptName then
-    Log.logError("Mogrify", scriptError or "Unable to create ImageMagick script.")
-    return false
+    return renderFailure("script", scriptError, failedPath)
   end
 
   local commandLine
@@ -243,10 +303,7 @@ local function mogrifyExecute(photo, params)
   local errorOutput
   local stderrPath
   local diagnostics = macDiagnostics()
-  local input, imagePath
   if diagnostics then
-    imagePath = tempFileName
-    input = inspectJpeg("Input", imagePath)
     local ok, script = LrTasks.pcall(LrFileUtils.readFile, scriptName)
     Log.logDebug("Mogrify", "Script " .. scriptName .. (ok and " contents:\n" or " read failed: ")
       .. tostring(script) .. " [end script]")
@@ -256,6 +313,7 @@ local function mogrifyExecute(photo, params)
     commandLine = '\"' .. mogrifyPath .. '\"' .. ' -script ' .. '\"' .. scriptName .. '\"'
     Log.logDebug("Mogrify", commandLine)
     local executeOk, result = LrTasks.pcall(LrTasks.execute, '\"' .. commandLine .. '\"')
+    local executeOk, result = true, 1
     if executeOk then
       returnCode = result
     else
@@ -291,20 +349,20 @@ local function mogrifyExecute(photo, params)
     end
     cleanupFile(stderrPath, "ImageMagick error output")
     if diagnostics then
-      local output = inspectJpeg("Output", imagePath)
-      if input and output then
-        Log.logDebug("Mogrify", "In-place JPEG bytes changed=" .. tostring(input ~= output))
-      end
+      inspectJpeg("Output", tempFileName)
     end
   end
 
-  local succeeded = returnCode == 0
-  if not succeeded then
-    local details = errorOutput and string.gsub(errorOutput, "%s+$", "") or ""
-    local message = "Error calling ImageMagick: " .. tostring(commandLine) ..
-      ", return code " .. tostring(returnCode)
-    if details ~= "" then message = message .. "\n" .. details end
-    Log.logError("Mogrify", message)
+  local succeeded, failure
+  if returnCode ~= 0 then
+    succeeded, failure = renderFailure("execute", errorOutput or "Unsuccessful exit", scriptName, returnCode)
+  else
+    local valid, validationError = validateJpeg(tempFileName)
+    if not valid then
+      succeeded, failure = renderFailure("output", validationError, scriptName, returnCode)
+    else
+      succeeded = true
+    end
   end
 
   local prefs = LrPrefs.prefsForPlugin(nil)
@@ -314,7 +372,7 @@ local function mogrifyExecute(photo, params)
     -- Clean up after both success and failure unless diagnostic logging is on.
     cleanupFile(scriptName, "ImageMagick script")
   end
-  return succeeded
+  return succeeded, failure
 end
 
 --[[----------------------------------------------------------------------------
@@ -763,7 +821,7 @@ function MogrifyUtils.createDiskImage(photo, xSize, ySize)
   local available, unavailableReason =
     PlatformUtils.getImageMagickAvailability()
   if available ~= true then
-    return nil, FocusPointPrefs.displayMode, unavailableReason or
+    return nil, LrPrefs.prefsForPlugin(nil).displayMode, unavailableReason or
       "ImageMagick is unavailable."
   end
   local fileName, displayMode, errorText = writeToDisk (photo, xSize, ySize)
@@ -774,7 +832,7 @@ function MogrifyUtils.createDiskImage(photo, xSize, ySize)
 end
 
 --[[----------------------------------------------------------------------------
-  public void
+  Returns true with rendered/no-markers, or false with failure details.
   drawFocusPoints(table photo, table focuspointsTable)
 
   Execute Mogrify to draw the focus points in focuspointsTable.
@@ -786,12 +844,14 @@ function MogrifyUtils.drawFocusPoints(photo, focuspointsTable)
   if params ~= nil then
     params = resizeParams .. params .. jpegQuality
     Log.logInfo("Mogrify", "Resizing image, drawing focus points and visualization frames")
-    if not mogrifyExecute(photo, params, true) then
-      Log.logError("Mogrify", "Errors occured. No markings applied")
-    end
-  else
-    Log.logInfo("Mogrify", "Nothing to draw - no focus points or visualization frames found")
+    local ok, failure = mogrifyExecute(photo, params)
+    if not ok then return false, failure end
+    return true, params:find("-draw ", 1, true) and "rendered" or "no-markers"
   end
+  local valid, reason = validateJpeg(tempFileName)
+  if not valid then return renderFailure("unmarked input", reason) end
+  Log.logInfo("Mogrify", "Nothing to draw - no focus points or visualization frames found")
+  return true, "no-markers"
 end
 
 --[[----------------------------------------------------------------------------

@@ -53,7 +53,7 @@ local prefs = LrPrefs.prefsForPlugin( nil )
 local getShotOrientation, getUserRotationAndMirroring, prepareRendering, createPointView, createOverlayViews
 
 --[[----------------------------------------------------------------------------
-  Returns the viewer and the decoded source for a possible Focus Mask launch.
+  Returns the viewer, decoded source for Focus Mask and optional Direct View fallback details.
   createPhotoView(table photo, int photoDisplayWidth, int photoDisplayHeight, table metadata)
 
   1. Populate focus points table using prepareRendering().
@@ -66,7 +66,7 @@ local getShotOrientation, getUserRotationAndMirroring, prepareRendering, createP
 function DefaultPointRenderer.createPhotoView(photo, photoDisplayWidth, photoDisplayHeight, metadata)
 
   local f = LrView.osFactory()
-  local photoView, overlayViews
+  local photoView, overlayViews, failure
 
   -- Retrieve autofocus points and prepare data for rendering
   local fpTable, markerSource = prepareRendering(photo, photoDisplayWidth, photoDisplayHeight, metadata)
@@ -91,18 +91,29 @@ function DefaultPointRenderer.createPhotoView(photo, photoDisplayWidth, photoDis
 
     -- Create a temporary image file. The image is obtained either from Lightroom's preview system or
     -- via Export fallback, then ImageMagick draws the focus point overlays onto that file.
-    local fileName, errorText
-    fileName, DefaultPointRenderer.imageSource, errorText =
-      MogrifyUtils.createDiskImage(photo, photoDisplayWidth, photoDisplayHeight)
+    local acquired, fileName, source, errorText = LrTasks.pcall(
+      MogrifyUtils.createDiskImage, photo, photoDisplayWidth, photoDisplayHeight)
+    if not acquired then errorText, fileName = tostring(fileName), nil end
+    DefaultPointRenderer.imageSource = source
     if MAC_ENV then
       Log.logDebug("DefaultPointRenderer", "Image source=" ..
         tostring(FocusPointPrefs.displayModeName[DefaultPointRenderer.imageSource]) ..
-        (fileName and "" or ("; showing acquisition error: " .. tostring(errorText))))
+        (fileName and "" or ("; acquisition failed: " .. tostring(errorText))))
     end
 
-    -- Was a temporary image created successfully?
     if fileName then
-      MogrifyUtils.drawFocusPoints(photo,fpTable)
+      local called, rendered, result = LrTasks.pcall(MogrifyUtils.drawFocusPoints, photo, fpTable)
+      if not called or not rendered then
+        failure = called and result or { stage = "render", reason = tostring(rendered) }
+      end
+    else
+      local available, reason = PlatformUtils.getImageMagickAvailability()
+      failure = { stage = "acquire", component = available == false, reason = reason or errorText }
+    end
+    if failure then
+      local cleaned, cleanupError = LrTasks.pcall(MogrifyUtils.cleanup)
+      if not cleaned then Log.logWarn("Mogrify", tostring(cleanupError)) end
+    else
       if MAC_ENV then
         Log.logDebug("DefaultPointRenderer", string.format("SDK picture value=%s viewport=%sx%s",
           fileName, tostring(photoDisplayWidth), tostring(photoDisplayHeight)))
@@ -115,63 +126,68 @@ function DefaultPointRenderer.createPhotoView(photo, photoDisplayWidth, photoDis
         },
       }
       if MAC_ENV then Log.logDebug("DefaultPointRenderer", "SDK picture view constructed") end
-    else
-      -- No image is available. Display an explanatory message instead.
-      photoView = f:view {
-        width  = photoDisplayWidth,
+    end
+  elseif requested ~= FocusPointPrefs.displayModeDirect then
+    failure = { stage = "availability", component = imageMagickAvailable == false,
+      reason = unavailableReason }
+  end
+
+  if not useDiskImage or failure then
+    -- Projection is mode-independent. Reuse the same decoded points and viewport.
+    local function directView()
+      DefaultPointRenderer.imageSource = FocusPointPrefs.displayModeDirect
+      -- create base view, i.e. only the image
+      local imageView = f:catalog_photo {
+        width = photoDisplayWidth,
         height = photoDisplayHeight,
-        f:column {
-            width  = photoDisplayWidth,
-            height = photoDisplayHeight,
-            f:spacer { fill_vertical = 1 },
-            f:static_text {
-                title = "Preview temporarily unavailable.\n\n" .. (errorText or ""),
-                width = photoDisplayWidth,
-                alignment = "center",
-            },
-            f:spacer { fill_vertical = 1 },
-        },
+        photo = photo,
       }
+
+      assert(imageView, "Lightroom could not construct the photo view")
+
+      -- Create a view that combines all focus point etc. markings
+      overlayViews = createOverlayViews(fpTable, photoDisplayWidth, photoDisplayHeight)
+
+      -- Create a table of the child views that make up the photo view
+      local children = { place = "overlapping" }
+
+      -- In MAC, the photo must be the first item in the overlay view order to be used as a background image
+      if MAC_ENV then table.insert(children, imageView) end
+
+      -- Insert the focus point overlays
+      for _, v in ipairs(overlayViews) do
+        table.insert(children, v)
+      end
+
+      -- On Windows, the photo must be the last item in the overlay view order to be used as a background image
+      if WIN_ENV then table.insert(children, imageView) end
+
+      -- Create the parent view
+      return f:view(children)
     end
-
-  else
-    -- Direct View uses Lightroom's in-memory image and overlay renderer.
-    -- This also remains the safe fallback if an unsupported stored mode reaches
-    -- the renderer despite the UI and preference normalization checks.
-    DefaultPointRenderer.imageSource = FocusPointPrefs.displayModeDirect
-    -- create base view, i.e. only the image
-    local imageView = f:catalog_photo {
-      width = photoDisplayWidth,
-      height = photoDisplayHeight,
-      photo = photo,
-    }
-
-    -- Create a view that combines all focus point etc. markings
-    overlayViews = createOverlayViews(fpTable, photoDisplayWidth, photoDisplayHeight)
-
-    -- Create a table of the child views that make up the photo view
-    local children = { place = "overlapping" }
-
-    -- In MAC, the photo must be the first item in the overlay view order to be used as a background image
-    if MAC_ENV then table.insert(children, imageView) end
-
-    -- Insert the focus point overlays
-    for _, v in ipairs(overlayViews) do
-      table.insert(children, v)
+    local ok, view = LrTasks.pcall(directView)
+    if not ok or not view then
+      Log.logError("Display", "Unable to construct Direct View: " .. tostring(view))
+      return nil, markerSource
     end
-
-    -- On Windows, the photo must be the last item in the overlay view order to be used as a background image
-    if WIN_ENV then table.insert(children, imageView) end
-
-    -- Create the parent view
-    photoView = f:view(children)
-
+    photoView = view
+    if failure then
+      local logDecision = failure.stage == "availability" and Log.logInfo or Log.logWarn
+      logDecision("Display", string.format(
+        "Configured=%s effective=Direct automatic Direct View fallback stage=%s scope=%s executable=%s reason=%s",
+        tostring(FocusPointPrefs.displayModeName[requested]), failure.stage,
+        failure.component and "session" or "photo", PlatformUtils.componentPath("imagemagick"),
+        tostring(failure.reason)))
+    elseif imageMagickAvailable == false then
+      Log.logInfo("Display", "Configured=Direct effective=Direct scope=session ImageMagick unavailable: "
+        .. tostring(unavailableReason))
+    end
   end
 
   -- This prevents the keyboard focus from being moved by unintentionally clicking on the photo
   photoView.mouse_down = function() return true  end
 
-  return photoView, markerSource
+  return photoView, markerSource, failure
 end
 
 --[[----------------------------------------------------------------------------

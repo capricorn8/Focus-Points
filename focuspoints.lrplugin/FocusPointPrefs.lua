@@ -293,7 +293,7 @@ function FocusPointPrefs.NormalizeDisplayMode(prefs)
 
   local available, reason = PlatformUtils.getImageMagickAvailability()
   if available ~= true then
-    prefs.displayMode = FocusPointPrefs.displayModeDirect
+    -- Only the effective viewer mode changes. Keep the configured mode for retry.
     return false, reason or "ImageMagick is unavailable; using Direct View."
   end
   return true
@@ -734,7 +734,7 @@ function FocusPointPrefs.genSectionsForBottomOfDialog( f, propertyTable )
   -- Display-mode rendering uses the bundled ImageMagick distribution on both
   -- supported platforms. On macOS, resolve compatibility asynchronously and
   -- bind the Plugin Manager controls so they update when detection completes.
-  local imageMagickAvailable, imageMagickUnavailableReason =
+  local imageMagickAvailable =
     PlatformUtils.getImageMagickAvailability()
   if imageMagickAvailable == nil then
     propertyTable[IMAGEMAGICK_UI_AVAILABLE_KEY] = false
@@ -742,20 +742,20 @@ function FocusPointPrefs.genSectionsForBottomOfDialog( f, propertyTable )
     LrTasks.startAsyncTask(function()
       local initializeOk, initializeError =
         LrTasks.pcall(PlatformUtils.initialize)
-      local available, reason = PlatformUtils.getImageMagickAvailability()
+      local available = PlatformUtils.getImageMagickAvailability()
       if not initializeOk then
         available = false
-        reason = "Unable to determine platform compatibility. " ..
-          tostring(initializeError)
+        Log.logWarn("Platform", "Unable to determine platform compatibility. " ..
+          tostring(initializeError))
       end
       propertyTable[IMAGEMAGICK_UI_AVAILABLE_KEY] = available == true
       propertyTable[IMAGEMAGICK_UI_TOOLTIP_KEY] = available and "" or
-        (reason or "ImageMagick is unavailable.")
+        "ImageMagick unavailable"
     end)
   else
     propertyTable[IMAGEMAGICK_UI_AVAILABLE_KEY] = imageMagickAvailable == true
     propertyTable[IMAGEMAGICK_UI_TOOLTIP_KEY] = imageMagickAvailable and "" or
-      (imageMagickUnavailableReason or "ImageMagick is unavailable.")
+      "ImageMagick unavailable"
   end
 
   local function imageMagickAvailabilityBinding()

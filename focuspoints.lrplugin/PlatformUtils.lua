@@ -341,6 +341,12 @@ function PlatformUtils.getFocusMaskAvailability()
   return focusMaskAvailability[1], focusMaskAvailability[2]
 end
 
+-- Operational failures affect only this module lifetime, never preferences.
+function PlatformUtils.disableImageMagick(reason)
+  imageMagickAvailability = { false, reason }
+  Log.logWarn('Platform', 'ImageMagick disabled until reload: ' .. reason)
+end
+
 -- Preview Image and Export Image share this check. It deliberately has its
 -- own component result/cache so missing ImageMagick never affects Focus Mask.
 -- Returns availability, explanation, and the bundled executable path.
@@ -369,7 +375,7 @@ function PlatformUtils.getImageMagickAvailability()
 
   local executable = PlatformUtils.componentPath('imagemagick')
 
-  if componentExists(executable) then
+  if componentExists(executable) == "file" then
     imageMagickAvailability = { true, nil, executable }
     Log.logInfo('Platform', 'ImageMagick availability: available (bundled executable).')
     return imageMagickAvailability[1], imageMagickAvailability[2],
