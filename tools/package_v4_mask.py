@@ -158,12 +158,12 @@ def component_catalog():
     catalog["windows-exiftool"] = descriptor(
         "ExifTool", "windows-x86_64", "upstream", "zip",
         ("exiftool.exe", "exiftool_files/exiftool.pl", "exiftool_files/perl.exe",
-         "exiftool_files/perl532.dll", "exiftool_files/LICENSE",
+         "README.txt", "exiftool_files/LICENSE",
          "exiftool_files/Licenses_Strawberry_Perl.zip", "exiftool_files/lib/Image/ExifTool.pm"),
-        ("exiftool_files", "exiftool_files/lib"), {"13.66": ("rename-launcher",)})
+        ("exiftool_files", "exiftool_files/lib"), {"upstream": ("rename-launcher",)})
     catalog["macos-exiftool"] = descriptor(
         "ExifTool", "macos-perl", "upstream", "tar.gz",
-        ("exiftool", "lib/Image/ExifTool.pm", "README"), ("lib",), {"13.66": ("perl-subtree",)})
+        ("exiftool", "lib/Image/ExifTool.pm", "README"), ("lib",), {"upstream": ("perl-subtree",)})
     return catalog
 
 
@@ -220,6 +220,13 @@ def _digest(value):
         fail("Invalid SHA-256 pin")
 
 
+def exiftool_names(version, windows):
+    if not isinstance(version, str) or not re.fullmatch(r"[0-9]{1,3}\.[0-9]{2}", version):
+        fail("Expected an exact ExifTool version such as 13.66")
+    root = f"exiftool-{version}_64" if windows else f"Image-ExifTool-{version}"
+    return root, root + (".zip" if windows else ".tar.gz"), f"checksums-{version}.txt"
+
+
 def validate_lock(lock):
     _fields(lock, ("schema", "layout", "components"))
     if (type(lock["schema"]) is not int or lock["schema"] != 1 or
@@ -237,8 +244,9 @@ def validate_lock(lock):
             if pin[field] != spec[field]:
                 fail(f"Identity conflict for {key}: {field}")
         config = pin["configuration"]
-        if (not isinstance(config, str) or config not in spec["configurations"] or
-                pin["transformations"] != list(spec["configurations"][config])):
+        policy = "upstream" if spec["source_kind"] == "upstream" else config
+        if (not isinstance(config, str) or policy not in spec["configurations"] or
+                pin["transformations"] != list(spec["configurations"][policy])):
             fail(f"Invalid configuration or transformations for {key}")
         for field in ("payload_sha256", "distribution_sha256"):
             _digest(pin[field])
@@ -246,10 +254,18 @@ def validate_lock(lock):
             fail(f"Unexplained payload change for {key}")
         src = pin["source"]
         if spec["source_kind"] == "upstream":
-            _fields(src, ("version", "archive_sha256", "filename"))
+            fields = ["version", "archive_sha256", "filename"]
+            if "manifest_sha256" in src:
+                fields.append("manifest_sha256")
+                _digest(src["manifest_sha256"])
+                if pin["payload_sha256"] != src["archive_sha256"]:
+                    fail("Upstream payload must be the original archive")
+            elif config != "13.66":  # P4.3.3 only, immutable ADMISSION receipts below
+                fail("Missing upstream manifest digest")
+            _fields(src, fields)
             _digest(src["archive_sha256"])
-            expected = "exiftool-13.66_64.zip" if spec["host"] == "windows" else "Image-ExifTool-13.66.tar.gz"
-            if src["version"] != config or src["filename"] != expected or pin["compatibility"] != "13.66":
+            _, expected, _ = exiftool_names(config, spec["host"] == "windows")
+            if src["version"] != config or src["filename"] != expected or pin["compatibility"] != config:
                 fail(f"Upstream version conflict for {key}")
             continue
         _fields(src, ("run_id", "attempt", "artifact_id", "artifact_name", "commit",
@@ -266,6 +282,8 @@ def validate_lock(lock):
         _fields(pin["compatibility"], spec["inputs"])
         if any(not isinstance(v, str) or not SHA_RE.fullmatch(v) for v in pin["compatibility"].values()):
             fail(f"Invalid input blob for {key}")
+    if pins["windows-exiftool"]["configuration"] != pins["macos-exiftool"]["configuration"]:
+        fail("Mixed ExifTool releases")
     return lock
 
 
@@ -2240,25 +2258,27 @@ def check_digest(path, expected):
         fail(f"Missing file or SHA-256 mismatch: {path}")
 
 
-def exiftool_payload(entry, key, record):
-    """Reconstruct the two P4.3.3 projections from authenticated upstream bytes."""
-    pin = record["pin"]
-    source = pin["source"]
-    filename = source["filename"]
-    expected = {filename, "Verified.csv", "manifest.json", "checksums-13.66.txt"}
-    if {x.name for x in entry.iterdir()} != expected:
-        fail(f"Unexpected upstream entry contents: {entry}")
-    check_digest(entry / "Verified.csv", record["reference_sha256"])
-    checks = entry / "checksums-13.66.txt"
-    check_digest(checks, record["checksum_sha256"])
-    digest = source["archive_sha256"]
-    if f"SHA2-256({filename})= {digest}" not in checks.read_text(encoding="utf-8").splitlines():
-        fail(f"Missing published checksum for {filename}")
-    blob = (entry / filename).read_bytes()
-    if im_hash(blob) != digest or digest != pin["payload_sha256"]:
-        fail(f"Invalid upstream archive: {filename}")
+def project_exiftool(key, version, blob):
+    """One reader for import and locked packaging, including excluded members."""
     windows = key == "windows-exiftool"
-    root = "exiftool-13.66_64" if windows else "Image-ExifTool-13.66"
+    root, _, _ = exiftool_names(version, windows)
+    seen, projected = {}, {}
+
+    def register(paths, name, directory):
+        prefix = ""
+        for part in name.split("/"):
+            if (re.search(r'[<>:"|?*\x00-\x1f]|[. ]$', part)
+                    or re.fullmatch(r"(?i)(?:con|prn|aux|nul|com[1-9Ã‚Â¹Ã‚Â²Ã‚Â³]|lpt[1-9Ã‚Â¹Ã‚Â²Ã‚Â³]|conin\$|conout\$)",
+                                    part.split(".")[0].rstrip())):
+                fail(f"Unsafe ExifTool path: {name}")
+            prefix = (prefix + "/" + part).lstrip("/")
+            folded = prefix.casefold()
+            kind = directory or prefix != name
+            old = paths.get(folded)
+            if old and (old[:2] != (prefix, kind) or (prefix == name and old[2])):
+                fail(f"Conflicting ExifTool path: {name}")
+            paths[folded] = (prefix, kind, prefix == name or bool(old and old[2]))
+
     data, original, inventory = {}, [], []
     with (zipfile.ZipFile(io.BytesIO(blob)) if windows else
           tarfile.open(fileobj=io.BytesIO(blob), mode="r:gz")) as archive:
@@ -2275,7 +2295,8 @@ def exiftool_payload(entry, key, record):
                 if not (directory or member.isfile()):
                     fail("Invalid upstream TAR member")
             name = validate_rel_path(raw, allow_directory_suffix=directory)
-            if name != root and not name.startswith(root + "/"):
+            register(seen, name, directory)
+            if (name == root and not directory) or (name != root and not name.startswith(root + "/")):
                 fail("Unexpected ExifTool root")
             content = b"" if directory else (archive.read(member) if windows
                                               else archive.extractfile(member).read())
@@ -2286,11 +2307,65 @@ def exiftool_payload(entry, key, record):
             rel = name[len(root) + 1:]
             if not rel or not (windows or rel in ("lib", "exiftool", "README") or rel.startswith("lib/")):
                 continue
+            if windows and rel == "exiftool.exe":
+                fail("Expected upstream (-k) launcher")
             if windows and rel == "exiftool(-k).exe":
                 rel = "exiftool.exe"
+            register(projected, rel, directory)
+            if not windows and item["mode"] != (0o755 if directory or rel == "exiftool" else 0o644):
+                fail(f"Unexpected Perl permissions: {rel}")
             inventory.append(dict(item, path=rel, target=None))
             if not directory:
                 data[rel] = content
+    spec = CATALOG[key]
+    dirs = {i["path"] for i in inventory if i["type"] == "directory"}
+    if not set(spec["files"]) <= data.keys() or not set(spec["directories"]) <= dirs:
+        fail(f"Incomplete ExifTool component: {key}")
+    base = "exiftool_files/" if windows else ""
+    for path, variable in ((base + "lib/Image/ExifTool.pm", rb"\$VERSION"),
+                           (base + "exiftool.pl" if windows else "exiftool", rb"my\s+\$version")):
+        found = re.findall(rb"^" + variable + rb"""\s*=\s*['"]([^'"]+)['"]\s*;""",
+                           data.get(path, b""), re.M)
+        if found != [version.encode()]:
+            fail(f"ExifTool version mismatch: {path}")
+    if windows:
+        if not {"exiftool_files/readme_windows.txt", "exiftool_files/windows_exiftool.txt"} <= data.keys():
+            fail("Missing Windows ExifTool documentation")
+        libraries = set(re.findall(rb"perl[0-9]+\.dll", data[base + "perl.exe"].lower()))
+        if len(libraries) != 1:
+            fail("Missing or ambiguous Perl runtime dependency")
+        for path in ("exiftool.exe", base + "perl.exe", base + libraries.pop().decode()):
+            exe = data.get(path, b"")
+            offset = int.from_bytes(exe[60:64], "little")
+            if exe[:2] != b"MZ" or exe[offset:offset+6] != b"PE\x00\x00\x64\x86":
+                fail(f"Expected x64 PE launcher: {path}")
+    return original, sorted(inventory, key=lambda x: x["path"]), data
+
+
+def exiftool_archive(directory, key, version):
+    _, filename, checks = exiftool_names(version, key == "windows-exiftool")
+    blob = (directory / filename).read_bytes()
+    lines = (directory / checks).read_text(encoding="utf-8").splitlines()
+    prefix = f"SHA2-256({filename})="
+    if [line for line in lines if line.startswith(prefix)] != [prefix + " " + im_hash(blob)]:
+        fail(f"Missing, duplicate or wrong published checksum for {filename}")
+    return blob
+
+
+def exiftool_payload(entry, key, record):
+    pin = record["pin"]
+    source = pin["source"]
+    version = source["version"]
+    _, filename, checks = exiftool_names(version, key == "windows-exiftool")
+    if {x.name for x in entry.iterdir()} != {filename, "Verified.csv", "manifest.json", checks}:
+        fail(f"Unexpected upstream entry contents: {entry}")
+    check_digest(entry / "Verified.csv", record["reference_sha256"])
+    check_digest(entry / checks, record["checksum_sha256"])
+    blob = exiftool_archive(entry, key, version)
+    if im_hash(blob) != source["archive_sha256"] or source["archive_sha256"] != pin["payload_sha256"]:
+        fail(f"Invalid upstream archive: {filename}")
+    original, inventory, data = project_exiftool(key, version, blob)
+
     compare_inventory(record["original"], original, compare_modes=True)
     compare_inventory(record["inventory"], inventory, compare_modes=True)
     if tree_digest(inventory) != pin["distribution_sha256"]:
@@ -2304,6 +2379,7 @@ def locked_payload(cache, key, requested):
     src = requested["source"]
     root = cache / "components" / spec["family"] / spec["platform"]
     if spec["source_kind"] == "upstream":
+        exiftool_names(src["version"], spec["host"] == "windows")
         entry = root / src["version"]
     else:
         if key == IM_KEY:
@@ -2314,11 +2390,16 @@ def locked_payload(cache, key, requested):
     if entry.resolve() != entry or not entry.is_dir():
         fail(f"Missing or redirected component entry: {entry}")
     attempt, manifest_hash = ADMISSION[key]
+    if spec["source_kind"] == "upstream":
+        manifest_hash = src.get("manifest_sha256", manifest_hash)
     check_digest(entry / "manifest.json", manifest_hash)
     if spec["source_kind"] == "upstream":
         windows_payload_inventory(entry)  # Reject linked files and directories.
         record = json.loads((entry / "manifest.json").read_bytes(), object_pairs_hook=_unique_json)
-        return exiftool_payload(entry, key, record)
+        pin, items, data = exiftool_payload(entry, key, record)
+        if "manifest_sha256" in src:
+            pin["source"]["manifest_sha256"] = manifest_hash
+        return pin, items, data
 
     record = verify_build8(entry, "D") if key == IM_KEY else verify_entry(entry)
     payload = record["payload"]

@@ -1,163 +1,71 @@
 # Updating ExifTool
 
-For Lua-only releases use [Release Packaging](Release-Packaging.md) directly.
+Run these commands on the Windows development host from the repository root in Take Command / TCC. Use Python 3.12. Only **promote** changes production selection. For a Lua-only release skip this procedure and use [Release Packaging](Release-Packaging.md).
 
-**Manual maintenance required.** Only 13.66 is admitted today. Neither packer import command imports ExifTool. The P4 scripts below are one-time Windows tools outside Git, pinned to old inputs. A new version requires reviewed Python edits. Preserve these scripts with the cache backups. A checkout alone cannot perform this update. Do not reuse the P4 activation scripts, which predate production layout 2.
+## 1. Prepare once
 
-## 1. Acquire both distributions of the same release
+Download the original files from [the official ExifTool project](https://sourceforge.net/projects/exiftool/files/) into one directory. Keep the ZIP and TAR compressed. Use the x64 ZIP, the portable Perl distribution and the published checksum file for the same version.
 
-Use one Windows PowerShell session with Python 3.12 and Git. Stop at any nonzero program exit. Check the exact release filenames at https://sourceforge.net/projects/exiftool/files/ first. Use portable Perl for Mac. If upstream names, layout, dependencies or checksum format change, review before continuing.
+- exiftool-VERSION_64.zip
+- Image-ExifTool-VERSION.tar.gz
+- checksums-VERSION.txt
 
-~~~powershell
-$ErrorActionPreference='Stop'
-$v=Read-Host 'Exact ExifTool version'
-if ($v -notmatch '^\d+\.\d+$') { throw 'Check version' }
-$r='D:\GitHub\Focus-Points'
-$c='D:\GitHub\Focus-Points-ReleaseCache'
-$dev='L:\Plugins\focuspoints.v4_mask.lrdevplugin'
-$w="C:\workspace\ExifTool-$v"
-if (Test-Path $w) { throw 'Use a fresh workspace' }
-$o="$w\P41-checks\originals"
-$a="$w\P432-checks"
-$b="$w\P433-checks"
-New-Item -ItemType Directory -Path $o,$a,$b,"$w\P43-checks" | Out-Null
-Copy-Item C:\workspace\P432-checks\adapter.py $a
-Copy-Item C:\workspace\P433-checks\publish.py $b
-$checks="checksums-$v.txt"
-$names=@($checks,"exiftool-$($v)_64.zip","Image-ExifTool-$v.tar.gz")
-$records=foreach ($n in $names) {
-  $url="https://sourceforge.net/projects/exiftool/files/$n/download"
-  $actual=curl.exe -fsSL -o "$o\$n" -w '%{url_effective}' $url
-  if ($LASTEXITCODE) { throw $n }
-  $sha=(Get-FileHash "$o\$n" -Algorithm SHA256).Hash.ToLowerInvariant()
-  if ($n -ne $checks -and (Get-Content "$o\$checks") -cnotcontains "SHA2-256($n)= $sha") { throw "Checksum mismatch $n" }
-  [pscustomobject]@{filename=$n;url=$url;host_url_without_query=($actual -split '\?')[0];preserved_utc=[datetime]::UtcNow.ToString('o');bytes=(Get-Item "$o\$n").Length;digests=@{sha256=$sha}}
-}
-$records | ConvertTo-Json -Depth 5 | Set-Content "$w\P41-checks\Acquisition.json" -Encoding ASCII
-$records | ForEach-Object { "$($_.filename) $($_.digests.sha256)" }
+Replace 13.66 below with the candidate version. Change the download path as needed. The existing 13.66 entries are already in production and will refuse reimport.
+
+~~~bat
+cd /d D:\GitHub\Focus-Points
+set ET=13.66
+set SRC=C:\Users\Karsten\Downloads
+python -B tools\update_exiftool.py prepare %ET% --source "%SRC%"
 ~~~
 
-If a mirror returns HTML, download the three original files through the official browser links. Repeat the loop replacing the curl and exit check with a prompt for the actual download URL. Require both SHA-256 matches. The checksum document from the same channel provides no independent signature.
+Stop on any error. The tool checks both SHA-256 values, wrapper names, embedded launcher and module versions, Windows x64 headers, Perl runtime, archive paths and types, collisions, required files and Perl modes. It strips enclosing directories, renames the Windows launcher, retains its companion tree and selects the Perl launcher, lib and README. Review any new upstream license requirements. The local checksum file must come from the trusted publisher. It is not independently signed by this tool.
 
-## 2. Prepare and review
+Prepared originals, checksum documents, inventories and manifests are stored in D:\GitHub\Focus-Points-ReleaseCache\components\ExifTool under windows-x86_64\VERSION and macos-perl\VERSION. A separate receipt in C:\workspace\FPV-ExifTool\prepared-VERSION.json binds both manifest hashes. Back up these receipts with the cache. Existing entries are never overwritten. Preparing a version does not select it. You can stop here indefinitely.
 
-Use a maintenance branch. Edit only the workspace copies of P4 scripts.
+## 2. Activate for development
 
-1. In adapter.py update PINS filenames, wrapper roots, archive SHA-256 values and CHECK for the checksum document. Update version literals in authenticate and unpack. Leave totals and REF pending.
-2. In tools/package_v4_mask.py add the version to both ExifTool configuration maps with the existing transformations. In validate_lock bind both filenames and compatibility to the admitted configuration. In exiftool_payload adapt both checksum filename references and archive roots to the selected version. Review required files including the Windows Perl DLL. Keep the synthetic fixture valid and retain the prior packer revision for reconstruction.
-3. Produce the candidate reference with the existing authenticated member reader. Review the result independently against upstream notices, archive listings and the prior reference before accepting it. This CSV is derived from the archives and cannot independently authenticate them.
+Close Lightroom. Confirm the regular plugin path is L:\Plugins\focuspoints.v4_mask.lrdevplugin. Use the same ET value throughout. After reopening a terminal, set it again.
 
-~~~powershell
-Set-Location $a
-@"
-import adapter as a, csv
-with a.REFERENCE.open('x',encoding='utf-8',newline='') as f:
-    out=csv.writer(f)
-    out.writerow('platform member target mode bytes sha256 repository development'.split())
-    for platform,(_,_,root,*_) in a.PINS.items():
-        win=platform=='Windows'
-        count=total=0
-        for name,mode,data in a.members(a.authenticate(a.SOURCE,platform),win):
-            if data is None: continue
-            if not name.startswith(root+'/'): raise ValueError(name)
-            rel=name[len(root)+1:]
-            if not win and rel not in ('README','exiftool') and not rel.startswith('lib/'): continue
-            target='exiftool.exe' if win and rel=='exiftool(-k).exe' else rel
-            out.writerow([platform,name,target,format(mode,'04o'),len(data),a.digest(data),'',''])
-            count+=1
-            total+=len(data)
-        print(platform,count,total)
-print('REF',a.digest(a.REFERENCE.read_bytes()))
-"@ | python -B -
-Compare-Object (Import-Csv C:\workspace\P43-checks\Verified.csv) (Import-Csv "$w\P43-checks\Verified.csv") -Property platform,target,mode
+~~~bat
+python -B tools\update_exiftool.py activate %ET%
 ~~~
 
-Windows keeps the full companion tree and README, stripping the wrapper and renaming only exiftool(-k).exe. Perl keeps README, exiftool (0755) and adjacent lib (files 0644). Investigate every unexpected difference. Enter the reviewed totals in PINS and the CSV digest in REF. Keep ExifTool.config outside both components.
+Both cache entries are verified against the receipt and reconstructed before touching the plugin. The tool replaces the entire bin\ExifTool directory by same-volume renames. No legacy overlay or merge occurs. Backups and activation history are beside the plugin under .focuspoints.v4_mask.lrdevplugin-ExifTool. Preserve that directory. The old pair is restored on a failed switch or verification. The production lock and plugin-owned ExifTool.config stay unchanged.
 
-~~~powershell
-python -B adapter.py run-A --source $o
-python -B adapter.py run-B --source $o
-Get-FileHash .\adapter.py, .\run-A\perl-modes.tar, .\run-B\perl-modes.tar
-git -C $r rev-parse HEAD
-$new="$a\run-A\bin\ExifTool"
-$exe="$new\windows-x86_64\exiftool.exe"
-& $exe -ver
-$photo=Read-Host 'Full ASCII test image path'
-$opts=@('-config',"$dev\ExifTool.config",'-G1','-s','-Make','-Model','-ImageWidth','-ImageHeight','-AFPointsInFocus',$photo)
-$oldTags=& "$dev\bin\ExifTool\windows-x86_64\exiftool.exe" @opts
-if ($LASTEXITCODE -or !$oldTags) { throw 'Baseline failed' }
-$newTags=& $exe @opts
-if ($LASTEXITCODE -or !$newTags) { throw 'Candidate failed' }
-Compare-Object $oldTags $newTags
+**Functional acceptance** â€” In the regular development plugin verify the logged version and correct metadata and AF markers for a known ASCII photo and a combined Japanese filename and directory. Check Metadata Viewer, repeat extraction and look for encoding warnings, failed commands and leftover argument files. Compare results with the previous version. The packer retains executable permissions from the TAR. Native Mac operation still needs a Mac test with a packaged plugin before distribution.
+
+## 3. Reject or postpone
+
+If the candidate was only prepared, do nothing. If activated, close Lightroom and run
+
+~~~bat
+python -B tools\update_exiftool.py rollback
 ~~~
 
-Both stages must pass and the mode witnesses must match. Require the exact reported version and investigate photographic differences.
+Rollback restores the immediate previous pair, even without the cache or download directory. It verifies the current tree and backup first. It never changes production selection. Do not edit the installed tree by hand. Restart Lightroom and check the previous version. To reconsider a candidate later, run activate with the same version, without repeating prepare.
 
-## 3. Publish and pin
+## 4. Promote only after acceptance
 
-In the copied publish.py update version literals, preflight HEAD to the clean reviewed maintenance commit containing descriptor changes, adapter and mode witness hashes and printed count. Keep the sibling paths. The old snapshot excludes all ExifTool versions. Narrow the exclusion to the two new version directories and descendants so older versions remain covered. Preserve every validation. Check both destinations before rehearsal.
+Return to the repository root. Start with a clean working tree and confirm the candidate is still active. The flag is your explicit acceptance, not an automated Lightroom test.
 
-~~~powershell
-Set-Location $b
-$dirs=@("$c\components\ExifTool\windows-x86_64\$v","$c\components\ExifTool\macos-perl\$v")
-foreach ($d in $dirs) { if (Test-Path $d) { throw "Already exists $d" } }
-python -B publish.py rehearse
+~~~bat
+git status --short
+python -B tools\update_exiftool.py promote %ET% --accepted
+git diff -- tools/v4-mask.lock.json
+git diff --check
 ~~~
 
-Inspect isolated-cache, Comparison.csv and both reconstructions. Each entry must contain the original archive, checksum document, Verified.csv and manifest.json. Only after review run each separately.
+Only windows-exiftool and macos-exiftool may differ. New upstream pins include source.manifest_sha256, replacing the need to edit Python admission constants. Existing 13.66 pins still use their original fixed receipts. Review and commit the lock before packaging. The packer reads the selected commit. To withdraw a promotion, restore the previous lock revision through Git after review. Development rollback alone never reverses promotion.
 
-~~~powershell
-python -B publish.py publish
-python -B publish.py verify
-foreach ($d in $dirs) {
-  Get-FileHash "$d\manifest.json"
-  (Get-Content "$d\manifest.json" -Raw | ConvertFrom-Json).pin | ConvertTo-Json -Depth 10
-}
+~~~bat
+python -B tools\package_v4_mask.py check-lock --source-revision HEAD --platform combined
+cmd.exe /d /c tools\Package-Windows.bat M0.5
+cmd.exe /d /c tools\Package-macOS.bat M0.5
 ~~~
 
-Publication is per entry. On partial failure retain evidence and stop before selection. Never overwrite another version.
+M0.5 is an example **plugin release label**. Choose an unused label. See [Release Packaging](Release-Packaging.md) for output locations.
 
-- In tools/package_v4_mask.py update only the two upstream ADMISSION tuples to (None, actual lowercase manifest SHA-256). Preserve Actions receipts. Each key admits one manifest at a time. Use the corresponding historical packer for old locks.
-- In tools/v4-mask.lock.json replace only components.windows-exiftool and components.macos-exiftool with the full matching pin objects displayed above. Check configuration, version, compatibility, original archive hash equal to payload_sha256, projected distribution_sha256 and transformations. No run IDs. Review the diff and commit before checking the committed lock. If the launcher DLL or descriptor requirements changed, recheck both configurations and the synthetic negative tests before admitting the new version.
+## Recovery limits
 
-~~~powershell
-Set-Location $r
-python -B tools/package_v4_mask.py check-lock --source-revision HEAD --platform combined
-@"
-import sys
-from pathlib import Path
-sys.path.insert(0,'tools')
-import package_v4_mask as p
-lock=p.read_lock(Path.cwd(),'HEAD')
-for key in ('windows-exiftool','macos-exiftool'):
-    pin=lock['components'][key]
-    actual,items,data=p.locked_payload(p.DEFAULT_CACHE.resolve(),key,pin)
-    if actual!=pin: raise ValueError(key)
-    print(key,len(data),actual['distribution_sha256'])
-"@ | python -B -
-~~~
-
-check-lock alone only checks source compatibility. Require both offline payload checks too.
-
-## 4. Activate locally and accept
-
-Close Lightroom. Stage the reviewed run-A tree beside the active directory. Never merge historical bin/exiftool with bin/ExifTool. The packer restores Mac modes from the original TAR.
-
-~~~powershell
-$bin="$dev\bin"
-$next="$bin\ExifTool-next-$v"
-$save="$bin\ExifTool-before-$v"
-if ((Test-Path $next) -or (Test-Path $save) -or ((Get-Item "$bin\ExifTool").Name -cne 'ExifTool')) { throw 'Check existing tree' }
-Copy-Item -LiteralPath $new -Destination $next -Recurse
-function Get-ExifTreeHashes($dir) {
-  Get-ChildItem -LiteralPath $dir -File -Recurse -Force | ForEach-Object { $_.FullName.Substring($dir.Length)+' '+(Get-FileHash -LiteralPath $_.FullName).Hash }
-}
-if (Compare-Object (Get-ExifTreeHashes $new) (Get-ExifTreeHashes $next) -CaseSensitive) { throw 'Copy mismatch' }
-Move-Item -LiteralPath "$bin\ExifTool" -Destination $save
-try { Move-Item -LiteralPath $next -Destination "$bin\ExifTool" }
-catch { Move-Item -LiteralPath $save -Destination "$bin\ExifTool"; throw }
-~~~
-
-Verify the logged version, ordinary and combined Unicode paths, focus markers, Metadata Viewer, repeated calls, argument-file cleanup and absence of encoding warnings. After acceptance move the backup outside the plugin. On failure close Lightroom, move the new tree aside and restore the old directory name. Revert the corresponding maintenance changes before releasing. Leave cache evidence intact.
-
-Use the [local packaging commands](Release-Packaging.md#4-generate-the-release-package) with the plugin release label. On macOS check the packaged executable bit, version, configuration and a known photo natively before distribution.
+Use one operation at a time. Windows has no single atomic exchange of these two populated directories. Keep Lightroom closed throughout activation and rollback. A power loss, forced termination or an OS lock that prevents restoration can require manual recovery. If interrupted, preserve the activation history, cache and C:\workspace\FPV-ExifTool\updating guard. Inspect both paths and the last backup before removing a stale guard. Do not combine parts of two versions or delete a conflicting cache entry. A changed upstream format, missing receipt or failed validation requires review.
