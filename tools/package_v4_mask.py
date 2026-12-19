@@ -1990,7 +1990,10 @@ def create_package_zip(zip_path: Path, plan: PackagePlan, components: dict[str, 
             "macos-focusmask": "focuspoints.lrplugin/bin/FocusMaskProcessor/",
             "macos-imagemagick": "focuspoints.lrplugin/bin/ImageMagick/",
         }
+        # Layout 2 has already staged all TAR files and literal symlink targets.
         for component_key, destination_prefix in component_prefixes.items():
+            if not components:
+                break
             entry_path, manifest = components[component_key]
             tar_path = entry_path / "payload" / manifest["payload"]["filename"]
             expected = {item["path"]: item for item in manifest["payload"]["inventory"]}
@@ -2162,6 +2165,8 @@ def validate_release_zip(zip_path: Path, plan: PackagePlan,
         ("macos-focusmask", "focuspoints.lrplugin/bin/FocusMaskProcessor/"),
         ("macos-imagemagick", "focuspoints.lrplugin/bin/ImageMagick/"),
     ):
+        if not components:
+            break
         _, manifest = components[component_key]
         for item in manifest["payload"]["inventory"]:
             packaged = actual[prefix + item["path"]]
@@ -2217,13 +2222,307 @@ def publish_without_overwrite(source: Path, destination: Path) -> None:
         raise
 
 
+# Layout 2 only. The original schema 2 manifests lack an attempt field.
+# These reviewed admission receipts bind the unchanged manifest bytes to the
+# successful GitHub attempt (P5.1 run and upload records). No discovery by date.
+ADMISSION = {
+    "macos-exiftool": (None, "3fc64ccbc3c2c049dd900d356f035474c2fe230c3edc8bdbb677b8473d7300f3"),
+    "windows-exiftool": (None, "9939a3b656e2bf78301ab76d03814612a665af5119c8c57c4c55148fd2f2e838"),
+    "macos-focusmask": (2, "495ce46715eca52e88ba082114c7590bc6932b4b0a2efb777ac43b9767045b69"),
+    "windows-focusmask": (1, "6f031bb29ecbe775c99b6f1b6fad17b614db6b27bc00752fa0182eca4369c3df"),
+    "macos-imagemagick": (1, "4f04ecc48f239420a03ee30bb5f318487637a2274b7b29bca3881db364c0ac3d"),
+    "windows-imagemagick": (1, "e8cef2b56bd009c61a778cc864106f9122551d24379b6681773c7b745154965e"),
+}
+
+
+def check_digest(path, expected):
+    if not path.is_file() or sha256_file(path) != expected:
+        fail(f"Missing file or SHA-256 mismatch: {path}")
+
+
+def exiftool_payload(entry, key, record):
+    """Reconstruct the two P4.3.3 projections from authenticated upstream bytes."""
+    pin = record["pin"]
+    source = pin["source"]
+    filename = source["filename"]
+    expected = {filename, "Verified.csv", "manifest.json", "checksums-13.66.txt"}
+    if {x.name for x in entry.iterdir()} != expected:
+        fail(f"Unexpected upstream entry contents: {entry}")
+    check_digest(entry / "Verified.csv", record["reference_sha256"])
+    checks = entry / "checksums-13.66.txt"
+    check_digest(checks, record["checksum_sha256"])
+    digest = source["archive_sha256"]
+    if f"SHA2-256({filename})= {digest}" not in checks.read_text(encoding="utf-8").splitlines():
+        fail(f"Missing published checksum for {filename}")
+    blob = (entry / filename).read_bytes()
+    if im_hash(blob) != digest or digest != pin["payload_sha256"]:
+        fail(f"Invalid upstream archive: {filename}")
+    windows = key == "windows-exiftool"
+    root = "exiftool-13.66_64" if windows else "Image-ExifTool-13.66"
+    data, original, inventory = {}, [], []
+    with (zipfile.ZipFile(io.BytesIO(blob)) if windows else
+          tarfile.open(fileobj=io.BytesIO(blob), mode="r:gz")) as archive:
+        for member in (archive.infolist() if windows else archive):
+            if windows:
+                directory = member.is_dir()
+                mode = member.external_attr >> 16
+                if (member.orig_filename != member.filename or member.flag_bits & 1
+                        or not (stat.S_ISDIR(mode) if directory else stat.S_ISREG(mode))):
+                    fail("Invalid upstream ZIP member")
+                raw = member.filename
+            else:
+                directory, mode, raw = member.isdir(), member.mode, member.name
+                if not (directory or member.isfile()):
+                    fail("Invalid upstream TAR member")
+            name = validate_rel_path(raw, allow_directory_suffix=directory)
+            if name != root and not name.startswith(root + "/"):
+                fail("Unexpected ExifTool root")
+            content = b"" if directory else (archive.read(member) if windows
+                                              else archive.extractfile(member).read())
+            item = dict(path=name, mode=stat.S_IMODE(mode), size=len(content),
+                        type="directory" if directory else "file",
+                        sha256=None if directory else im_hash(content))
+            original.append(item)
+            rel = name[len(root) + 1:]
+            if not rel or not (windows or rel in ("lib", "exiftool", "README") or rel.startswith("lib/")):
+                continue
+            if windows and rel == "exiftool(-k).exe":
+                rel = "exiftool.exe"
+            inventory.append(dict(item, path=rel, target=None))
+            if not directory:
+                data[rel] = content
+    compare_inventory(record["original"], original, compare_modes=True)
+    compare_inventory(record["inventory"], inventory, compare_modes=True)
+    if tree_digest(inventory) != pin["distribution_sha256"]:
+        fail("ExifTool distribution digest mismatch")
+    return pin, inventory, data
+
+
+def locked_payload(cache, key, requested):
+    """Authenticate one entry. Return independently verified pin, members and file bytes."""
+    spec = CATALOG[key]
+    src = requested["source"]
+    root = cache / "components" / spec["family"] / spec["platform"]
+    if spec["source_kind"] == "upstream":
+        entry = root / src["version"]
+    else:
+        if key == IM_KEY:
+            if requested["configuration"] != "D-system":
+                fail("Only D-system is qualified for locked packaging")
+            root = root / "D"
+        entry = root / (src["run_id"] + "-" + src["commit"])
+    if entry.resolve() != entry or not entry.is_dir():
+        fail(f"Missing or redirected component entry: {entry}")
+    attempt, manifest_hash = ADMISSION[key]
+    check_digest(entry / "manifest.json", manifest_hash)
+    if spec["source_kind"] == "upstream":
+        windows_payload_inventory(entry)  # Reject linked files and directories.
+        record = json.loads((entry / "manifest.json").read_bytes(), object_pairs_hook=_unique_json)
+        return exiftool_payload(entry, key, record)
+
+    record = verify_build8(entry, "D") if key == IM_KEY else verify_entry(entry)
+    payload = record["payload"]
+    items = payload["inventory"]
+    if key == IM_KEY:
+        outer = record["artifacts"][0]
+        artifact_id = outer["id"]
+        if record["attempt"] != attempt or record["variant"] != "D":
+            fail("Invalid Build 8 provenance")
+    else:
+        outer = record["original_artifact"]
+        artifact_id = record["artifact_id"]
+    if (record["repository"] != REPOSITORY or record["branch"] != BRANCH
+            or record["workflow_path"] != spec["workflow_path"]):
+        fail("Unexpected Actions provenance")
+    source = dict(run_id=record["workflow_run_id"], attempt=attempt, artifact_id=artifact_id,
+                  artifact_name=record["artifact_name"], commit=record["build_commit_sha"],
+                  archive_sha256=outer["sha256"], variant=record.get("variant"))
+    pin = {field: spec[field] for field in ("component_id", "family", "platform", "source_kind")}
+    config = "D-system" if key == IM_KEY else "original"
+    pin.update(source=source, payload_sha256=payload["sha256"], configuration=config,
+               transformations=list(spec["configurations"][config]),
+               compatibility={i["path"]: i["git_blob_sha"] for i in record["build_inputs"]})
+    data = {}
+    if key == IM_KEY:
+        files = im_zip((entry / "original.zip").read_bytes(), {i["path"] for i in items})
+        prefix = spec["platform"] + "/"
+        if prefix + "bin/vcomp140.dll" not in files or len(files) != 17:
+            fail("Missing original D runtime")
+        for path, content in files.items():
+            if not path.startswith(prefix):
+                fail("Unexpected D payload prefix")
+            if path != prefix + "bin/vcomp140.dll":
+                data[path[len(prefix):]] = content
+        items = [dict(path=n, type="file", size=len(b), sha256=im_hash(b), target=None)
+                 for n, b in data.items()]
+        pin["distribution_sha256"] = tree_digest(items)
+    else:
+        wrapper = entry / outer["filename"]
+        check_digest(wrapper, outer["sha256"])
+        if wrapper.stat().st_size != outer["size"]:
+            fail("Wrong original artifact length")
+        if key == "windows-focusmask":
+            compare_inventory(items, windows_artifact_inventory(wrapper), compare_modes=True)
+            data = {i["path"]: entry / "payload" / i["path"] for i in items if i["type"] == "file"}
+        else:
+            # Hash the sole inner TAR directly. verify_entry checked the retained
+            # TAR against its inventory, including Unix modes and link targets.
+            with zipfile.ZipFile(wrapper) as z:
+                if z.namelist() != [payload["filename"]]:
+                    fail("Unexpected original macOS wrapper contents")
+                with z.open(payload["filename"]) as stream:
+                    if sha256_stream(stream) != (payload["sha256"], payload["size"]):
+                        fail("Original macOS payload mismatch")
+            prefix = spec["platform"] + "/"
+            if any(not i["path"].startswith(prefix) and i["path"] != spec["platform"] for i in items):
+                fail("Unexpected macOS payload prefix")
+            items = [dict(i, path=i["path"][len(prefix):]) for i in items
+                     if i["path"] != spec["platform"]]
+            data = entry / "payload" / payload["filename"]
+        pin["distribution_sha256"] = payload["sha256"]
+    return pin, items, data
+
+
+def stage_common(repo, commit, stage, plan):
+    """Batch read only common, tracked blobs. No Git bin path enters layout 2."""
+    records = git_tree_records(repo, commit)
+    selected = {}
+    for rel, item in records.items():
+        if rel.split("/")[0].casefold() == "bin" or not source_file_is_in_release(rel):
+            continue
+        if item["type"] != "blob" or item["mode"] not in ("100644", "100755"):
+            fail(f"Unexpected common source type: {rel}")
+        if rel in ("Require.lua", "Profiler.lua") or rel.casefold().startswith("test_"):
+            fail(f"Development-only file: {rel}")
+        selected[rel] = item
+    if not {"Info.lua", "PlatformUtils.lua", "FocusMaskResize.py", "ExifTool.config"} <= selected.keys():
+        fail("Incomplete common plugin sources")
+    for tree in ("assets/", "focus_points/"):
+        if not any(n.startswith(tree) for n in selected):
+            fail(f"Missing common source tree {tree}")
+    request = "".join(i["oid"] + "\n" for i in selected.values()).encode()
+    blobs = io.BytesIO(subprocess.check_output(["git", "cat-file", "--batch"], cwd=repo, input=request))
+    for rel, item in selected.items():
+        oid, kind, size = blobs.readline().split()
+        content = blobs.read(int(size))
+        if (oid.decode() != item["oid"] or kind != b"blob" or len(content) != int(size)
+                or blobs.read(1) != b"\n"):
+            fail(f"Invalid Git response for {rel}")
+        stage_member(stage, plan, item["path"], dict(type="file", mode=int(item["mode"], 8) & 0o777,
+                                                    size=len(content), sha256=im_hash(content)), content)
+
+
+def stage_member(stage, plan, name, item, data=None):
+    kind = item["type"]
+    mode = item.get("mode") or (0o755 if kind == "directory" or name.endswith(".exe") else 0o644)
+    if kind == "symlink":
+        # No host symlink creation or dereferencing. Keep the exact link in the plan.
+        target = item["target"]
+        plan.add(name, kind, mode, target=target,
+                 source={"kind": "literal", "data": target.encode("utf-8", "surrogateescape")})
+        return
+    path = stage / name
+    plan.add(name, kind, mode, size=item["size"], sha256=item["sha256"], explicit=True,
+             source={"kind": "file", "path": path})
+    if kind == "directory":
+        path.mkdir(parents=True, exist_ok=True)
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("xb") as output:
+        if isinstance(data, bytes):
+            output.write(data)
+        elif isinstance(data, Path):
+            with data.open("rb") as stream:
+                shutil.copyfileobj(stream, output)
+        else:
+            shutil.copyfileobj(data, output)
+    check_digest(path, item["sha256"])
+
+
+def stage_locked_component(stage, plan, key, items, data):
+    spec = CATALOG[key]
+    root = "focuspoints.lrplugin/" + spec["destination"] + "/"
+    by_name = {i["path"]: i for i in items}
+    if len(by_name) != len(items):
+        fail(f"Duplicate entries for {key}")
+    if isinstance(data, Path):
+        with tarfile.open(data, "r:gz") as tar:
+            for member in tar:
+                if member.name == spec["platform"] and member.isdir():
+                    plan.add(root[:-1], "directory", member.mode, explicit=True)
+                    continue
+                rel = member.name.removeprefix(spec["platform"] + "/")
+                item = by_name.pop(rel, None)
+                if item is None or member.mode & 0o777 != item["mode"]:
+                    fail("Unexpected staged TAR member")
+                stream = tar.extractfile(member) if member.isfile() else None
+                stage_member(stage, plan, root + rel, item, stream)
+        if by_name:
+            fail("Incomplete staged TAR")
+    else:
+        for rel, item in by_name.items():
+            stage_member(stage, plan, root + rel, item, data.get(rel))
+    for kind, names in (("file", spec["files"]), ("directory", spec["directories"])):
+        for name in names:
+            if plan.entries.get(root + name, {}).get("type") != kind:
+                fail(f"Missing {key} {kind}: {name}")
+
+
+def prepare_locked(repo, commit, cache, platform, stage):
+    lock = read_lock(repo, commit)
+    check_lock_inputs(repo, commit, lock, platform)
+    plan = PackagePlan()
+    stage_common(repo, commit, stage, plan)
+    selector = "focuspoints.lrplugin/PlatformUtils.lua"
+    if (stage / selector).read_bytes().splitlines().count(b"local activeLayout = 2") != 1:
+        fail("Selected Git runtime is not configured for layout 2")
+
+    def lookup(key, requested):
+        actual, items, data = locked_payload(cache, key, requested)
+        if actual == requested:
+            stage_locked_component(stage, plan, key, items, data)
+        return [actual]
+
+    locked_plan(lock, platform, lookup)
+    selected = {k: lock["components"][k] for k in target_keys(platform)}
+    return plan, selected
+
+
+
+
 def command_package(args, repo_root: Path, cache_root: Path) -> None:
     platform = getattr(args, "platform", "combined")
-    if platform != "combined":
+    locked = getattr(args, "locked", False)
+    if locked:
+        if not args.source_revision or any((args.windows_run_id, args.macos_run_id, args.imagemagick_run_id)):
+            fail("Locked packaging requires an explicit source revision and no run IDs")
+    elif platform != "combined":
         fail("Single-platform release packaging is disabled until layout 2 is qualified")
+    elif not all((args.windows_run_id, args.macos_run_id, args.imagemagick_run_id)):
+        fail("Historical layout 1 requires all three run IDs")
     package_time = capture_package_timestamp()
-    zip_timestamp = zip_timestamp_from_local(package_time)
-    source_commit = resolve_git_commit(repo_root, args.source_revision)
+    source_commit = resolve_git_commit(repo_root, args.source_revision or "HEAD")
+    if locked:
+        suffix = {"windows": "-Windows", "macos": "-macOS", "combined": ""}[platform]
+        output = Path(args.output or f"Focus-Points-V4-PRE-M0.4{suffix}.zip").expanduser().resolve()
+        if output.is_relative_to(cache_root.resolve()):
+            fail("Locked output must be outside the component cache")
+        output.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix=".fp-", dir=output.parent) as temp:
+            plan, selected = prepare_locked(repo_root, source_commit, cache_root, platform, Path(temp))
+            metadata = {}
+            for key, pin in selected.items():
+                source = pin["source"]
+                metadata[key] = dict(pin, artifact_sha256=source["archive_sha256"])
+                if pin["source_kind"] == "actions":
+                    metadata[key].update(workflow_run_id=source["run_id"], build_commit_sha=source["commit"],
+                                         workflow_event="workflow_dispatch", artifact_name=source["artifact_name"])
+            extra = dict(layout=2, platform=platform, components=metadata,
+                         lock_sha256=im_hash(subprocess.check_output(
+                             ["git", "cat-file", "blob", source_commit + ":" + LOCK_PATH], cwd=repo_root)),
+                         selector_sha256=plan.entries["focuspoints.lrplugin/PlatformUtils.lua"]["sha256"])
+            return emit_package(output, source_commit, package_time, plan, {}, extra)
+
     selected = {
         "windows-focusmask": args.windows_run_id,
         "macos-focusmask": args.macos_run_id,
@@ -2257,7 +2556,12 @@ def command_package(args, repo_root: Path, cache_root: Path) -> None:
              .format(source_commit, " | ".join(incompatible)))
 
     plan = prepare_package_plan(repo_root, source_commit, components)
-    output = Path(args.output).expanduser().resolve()
+    output = Path(args.output or "Focus-Points-V4-Mask-PRE1.zip").expanduser().resolve()
+    emit_package(output, source_commit, package_time, plan, components)
+
+
+def emit_package(output, source_commit, package_time, plan, components, extra=None):
+    zip_timestamp = zip_timestamp_from_local(package_time)
     if output.suffix.lower() != ".zip":
         fail("Release output must have a .zip extension: {}.".format(output))
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -2296,6 +2600,12 @@ def command_package(args, repo_root: Path, cache_root: Path) -> None:
                             "sha256": zip_digest},
             "validation": validation,
         }
+        if extra is not None:
+            release_manifest.update(extra)
+            validation["macos_tar_members_compared"] = sum(
+                name.startswith(("focuspoints.lrplugin/bin/FocusMaskProcessor/macos-arm64",
+                                 "focuspoints.lrplugin/bin/ImageMagick/macos-arm64"))
+                for name in plan.entries)
         write_manifest(temp_manifest, release_manifest)
         if output.exists() or manifest_path.exists():
             fail("Release output appeared during packaging; refusing to overwrite.")
@@ -2366,16 +2676,17 @@ def build_parser() -> argparse.ArgumentParser:
     )
     add_cache_arg(packager)
     packager.add_argument("--platform", choices=TARGETS, default="combined")
-    packager.add_argument("--windows-run-id", required=True, metavar="RUN_ID",
+    packager.add_argument("--locked", action="store_true", help="Use the committed layout 2 lock offline.")
+    packager.add_argument("--windows-run-id", metavar="RUN_ID",
                           help="Cached Windows Focus Mask Processor workflow run ID.")
-    packager.add_argument("--macos-run-id", required=True, metavar="RUN_ID",
+    packager.add_argument("--macos-run-id", metavar="RUN_ID",
                           help="Cached macOS Focus Mask Processor workflow run ID.")
-    packager.add_argument("--imagemagick-run-id", required=True, metavar="RUN_ID",
+    packager.add_argument("--imagemagick-run-id", metavar="RUN_ID",
                           help="Cached macOS ImageMagick workflow run ID.")
-    packager.add_argument("--source-revision", default="HEAD", metavar="REVISION",
-                          help="Committed Git revision used as package source (default: HEAD).")
-    packager.add_argument("--output", default="Focus-Points-V4-Mask-PRE1.zip", metavar="ZIP_PATH",
-                          help="Output ZIP path (default: %(default)s); must not already exist.")
+    packager.add_argument("--source-revision", metavar="REVISION",
+                          help="Committed Git revision used as package source (legacy default: HEAD).")
+    packager.add_argument("--output", metavar="ZIP_PATH",
+                          help="Output ZIP path (default depends on layout and target); must not already exist.")
     subparsers.add_parser("verify-baseline", help="Verify pinned historical Windows ImageMagick Git blobs.")
     check = subparsers.add_parser("check-lock", help="Validate a committed lock without importing components.")
     check.add_argument("--source-revision", default="HEAD")

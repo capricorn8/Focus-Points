@@ -823,5 +823,94 @@ class Build8Tests(unittest.TestCase):
         self.assertFalse(self.target("D").exists())
 
 
+class LockedPackageTests(unittest.TestCase):
+    def setUp(self):
+        import json
+        self.lock = json.loads(pathlib.Path(__file__).with_name("v4-mask.lock.json").read_bytes())
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = pathlib.Path(temp.name).resolve()
+
+    def test_explicit_revision_and_no_mixed_selection(self):
+        for args in ([], ["--source-revision", COMMIT, "--windows-run-id", "123"]):
+            parsed = package.build_parser().parse_args(["package", "--locked"] + args)
+            with self.assertRaisesRegex(package.PackageError, "explicit"):
+                package.command_package(parsed, None, None)
+
+    def test_missing_component(self):
+        key = "macos-imagemagick"
+        with self.assertRaisesRegex(package.PackageError, "Missing"):
+            package.locked_payload(self.root, key, self.lock["components"][key])
+
+    def test_pin_mismatch(self):
+        import copy
+        key = "macos-focusmask"
+        for field in ("archive_sha256", "attempt", "payload_sha256", "distribution_sha256"):
+            bad = copy.deepcopy(self.lock)
+            pin = bad["components"][key]
+            obj = pin if field in pin else pin["source"]
+            obj[field] = 1 if field == "attempt" else "0" * 64
+            with self.subTest(field=field), self.assertRaises(package.PackageError):
+                package.locked_plan(bad, "macos", lambda k, pin: [self.lock["components"][k]])
+
+    def test_case_collision(self):
+        plan = package.PackagePlan()
+        plan.add("focuspoints.lrplugin/bin/ExifTool", "directory", 0o755, explicit=True)
+        with self.assertRaises(package.PackageError):
+            plan.add("focuspoints.lrplugin/bin/exiftool", "directory", 0o755, explicit=True)
+
+    def test_staged_file_hash(self):
+        item = dict(type="file", size=1, sha256=package.im_hash(b"a"))
+        with self.assertRaises(package.PackageError):
+            package.stage_member(self.root, package.PackagePlan(), "focuspoints.lrplugin/foo", item, b"b")
+
+    def test_failed_validation_does_not_publish(self):
+        with mock.patch.object(package, "validate_release_zip", side_effect=package.PackageError("CRC")):
+            with self.assertRaisesRegex(package.PackageError, "CRC"):
+                package.emit_package(self.root / "bad.zip", COMMIT, package.capture_package_timestamp(),
+                                     package.PackagePlan(), {})
+        self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_layout_guard_and_cleanup(self):
+        def stage(repo, commit, root, plan):
+            path = root / "focuspoints.lrplugin/PlatformUtils.lua"
+            path.parent.mkdir()
+            path.write_bytes(b"local activeLayout = 1")
+        args = package.build_parser().parse_args(["package", "--locked", "--source-revision", COMMIT,
+                                                  "--output", str(self.root / "bad.zip")])
+        with mock.patch.object(package, "resolve_git_commit", return_value=COMMIT), \
+                mock.patch.object(package, "read_lock", return_value=self.lock), \
+                mock.patch.object(package, "check_lock_inputs"), mock.patch.object(package, "stage_common", stage):
+            with self.assertRaisesRegex(package.PackageError, "layout 2"):
+                package.command_package(args, self.root, self.root / "cache")
+        self.assertEqual(list(self.root.iterdir()), [])
+
+    @unittest.skipUnless(os.getenv("FPV_LAYOUT2_CACHE"), "requires qualified offline cache")
+    def test_offline_projections_and_corrupt_copies(self):
+        import shutil
+        cache = pathlib.Path(os.environ["FPV_LAYOUT2_CACHE"]).resolve()
+        def lookup(key, pin):
+            verified, items, data = package.locked_payload(cache, key, pin)
+            self.assertTrue(items)
+            return [verified]
+        for target in ("windows", "macos", "combined"):
+            self.assertEqual(len(package.locked_plan(self.lock, target, lookup)), 6 if target == "combined" else 3)
+        key = "macos-imagemagick"
+        pin = self.lock["components"][key]
+        src = pin["source"]
+        rel = pathlib.Path("components", pin["family"], pin["platform"], src["run_id"] + "-" + src["commit"])
+        dest = self.root / rel
+        shutil.copytree(cache / rel, dest)
+        package.locked_payload(self.root, key, pin)
+        for file in (dest / (src["artifact_name"] + ".zip"), next((dest / "payload").glob("*.tar.gz")),
+                     dest / "manifest.json"):
+            saved = file.read_bytes()
+            file.write_bytes(saved + b"x")
+            with self.subTest(file=file.name), self.assertRaises(package.PackageError):
+                package.locked_payload(self.root, key, pin)
+            file.write_bytes(saved)
+
+
+
 if __name__ == "__main__":
     unittest.main()
