@@ -20,7 +20,7 @@
 
   Purpose of this module:
   Add a logging facility to the plugin.
-  Write FocusPoints.log in Lightroom Classic's log folder using buffered Lua I/O.
+  Write FocusPoints.log in Lightroom Classic's log folder using Lua memory batches.
 ------------------------------------------------------------------------------]]
 local Log = {}
 
@@ -43,6 +43,9 @@ local newline = WIN_ENV and "\r\n" or "\n"
 -- require caches. Share one writer in the plugin's Lua environment.
 _G.focusPointsLogWriter = _G.focusPointsLogWriter or {}
 local writer = _G.focusPointsLogWriter
+local batchLimit = 16 * 1024
+writer.entries = writer.entries or {}
+writer.bytes = writer.bytes or 0
 
 -- File methods can return nil plus an error or raise an exception.
 -- Avoid repeated failing I/O until the next reset. Never log recursively.
@@ -50,17 +53,6 @@ local function checkFileResult(ok, result, detail)
   if ok and result then return true end
   writer.failure = tostring((ok and detail or result) or "Log file unavailable")
   return false
-end
-
-function Log.close()
-  local file = writer.file
-  writer.file = nil
-  if file then checkFileResult(pcall(file.close, file)) end
-end
-
-function Log.flush()
-  local file = writer.file
-  if file and not checkFileResult(pcall(file.flush, file)) then Log.close() end
 end
 
 function Log.getFailure()
@@ -77,15 +69,32 @@ local function openFile()
   return io.open(path, "ab")
 end
 
-local function writeEntry(level, message)
-  if not writer.file then
-    local file, err = openFile()
-    if not file then return nil, err end
-    writer.file = file
+-- Only synchronous file I/O occurs while the local handle is live.
+-- Never replay a possibly partial batch after a write or close failure.
+function Log.flush()
+  if writer.bytes == 0 then return end
+  local batch = table.concat(writer.entries)
+  writer.entries, writer.bytes = {}, 0
+  local ok, file, err = pcall(openFile)
+  if not checkFileResult(ok, file, err) then return end
+  local wrote, result, detail = pcall(file.write, file, batch)
+  local closed, status, reason = pcall(file.close, file)
+  if checkFileResult(wrote, result, detail) then
+    checkFileResult(closed, status, reason)
   end
+end
+
+function Log.close()
+  Log.flush()
+end
+
+local function writeEntry(level, message)
   local timestamp = LrDate.timeToUserFormat(LrDate.currentTime(), "%m/%d/%Y %H:%M:%S")
   local severity = level == "FULL" and "DEBUG" or level
-  return writer.file:write(timestamp .. " " .. severity .. "\t" .. message .. newline)
+  local entry = timestamp .. " " .. severity .. "\t" .. message .. newline
+  writer.entries[#writer.entries + 1] = entry
+  writer.bytes = writer.bytes + #entry
+  return true
 end
 
 Log.warningsEncountered = nil
@@ -153,7 +162,7 @@ local function doLog(level, group, message)
   if writer.failure then return end
   if not checkFileResult(pcall(writeEntry, level, str)) then
     Log.close()
-  elseif level == "WARN" or level == "ERROR" then
+  elseif writer.bytes >= batchLimit or level == "WARN" or level == "ERROR" then
     Log.flush()
   end
 end
@@ -252,6 +261,7 @@ end
   Returns true if a log file exists.
 ------------------------------------------------------------------------------]]
 function Log.fileExists()
+  Log.flush()
   local ok, exists = pcall(LrFileUtils.exists, Log.getLogFileName())
   if not ok then
     writer.failure = tostring(exists)
@@ -267,8 +277,8 @@ end
   Delete/reset log file. Called during Log.initialize().
 ------------------------------------------------------------------------------]]
 function Log.delete()
-  writer.failure = nil
   Log.close()
+  writer.failure = nil
   local path = Log.getLogFileName()
   if Log.fileExists() then
     local ok, deleted = pcall(LrFileUtils.delete, path)

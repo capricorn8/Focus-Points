@@ -100,6 +100,57 @@ function ExifUtils.findFirstMatchingValue(metadata, keys)
   return nil
 end
 
+local function validPath(s)
+  if not s or s == "" or s:find("[%z\r\n]") or s:find("^%s") or s:sub(1,3) == "\239\187\191" then return false end
+  local i = 1
+  while i <= #s do
+    local a, b = s:byte(i, i+1)
+    local n = a < 128 and 1 or a < 194 and 0 or a < 224 and 2 or a < 240 and 3 or a < 245 and 4 or 0
+    if n == 0 or i+n-1 > #s then return false end
+    for j = i+1, i+n-1 do
+      if s:byte(j) < 128 or s:byte(j) > 191 then return false end
+    end
+    if (a == 224 and b < 160) or (a == 237 and b >= 160)
+      or (a == 240 and b < 144) or (a == 244 and b >= 144) then return false end
+    i = i+n
+  end
+  return true
+end
+
+-- Windows receives one literal UTF-8 path per argument file. Each request
+-- owns the sibling of its UUID output file until ExifTool returns.
+local function executeExifTool(cmd, output, path)
+  if not WIN_ENV then return LrTasks.execute(cmd) end
+  local arg, handle
+  local ok, rc = LrTasks.pcall(function()
+    assert(validPath(path), "Invalid UTF-8 or unsafe argument line")
+    local target = output .. ".args"
+    assert(not LrFileUtils.exists(target), "Argument filename collision")
+    handle = assert(io.open(target, "wb"))
+    arg = target
+    assert(handle:write(path, "\n"))
+    assert(handle:close())
+    handle = nil
+    assert(LrFileUtils.readFile(arg) == path .. "\n", "Argument byte mismatch")
+    return LrTasks.execute(cmd)
+  end)
+  if handle then pcall(function() handle:close() end) end
+  if arg then
+    local removed, detail = LrTasks.pcall(function()
+      if LrFileUtils.exists(arg) then assert(LrFileUtils.delete(arg)) end
+      assert(not LrFileUtils.exists(arg), "Still present")
+    end)
+    if not removed then
+      Log.logWarn("ExifUtils", "Unable to delete " .. arg .. " (" .. tostring(detail) .. ")")
+    end
+  end
+  if not ok then
+    Log.logError("ExifUtils", "ExifTool invocation failed: " .. tostring(rc))
+    return -1
+  end
+  return rc
+end
+
 --[[----------------------------------------------------------------------------
   public string
   getBinaryValue(table photo, string key)
@@ -127,7 +178,7 @@ function ExifUtils.getBinaryValue(photo, key)
     key = string.gsub(key, " ", "")
     if WIN_ENV then
       -- windows needs " around the entire command and then " around each path
-      cmd = '""' .. exiftool .. '" -u -b -' .. key .. ' "' .. path .. '" > "' .. output .. '""'
+      cmd = '""' .. exiftool .. '" -u -b -' .. key .. ' -charset filename=UTF8 -@ "' .. output .. '.args" > "' .. output .. '""'
     else
       exiftool = string.gsub(exiftool, "'", singleQuoteWrap)
       path = string.gsub(path, "'", singleQuoteWrap)
@@ -137,7 +188,7 @@ function ExifUtils.getBinaryValue(photo, key)
     Log.logDebug("ExifUtils", "ExifTool command: " .. cmd)
 
     -- Call ExifTool to output key's value in binary format
-    rc = LrTasks.execute(cmd)
+    rc = executeExifTool(cmd, output, path)
     if rc == 0 then
       -- Read redirected stdout from temp file to save output
       result = LrFileUtils.readFile(output)
@@ -209,12 +260,9 @@ local function getExifCmd(targetPhoto, includeGroupNames, metadataFileName)
     options = focusPointOptions
   end
   if WIN_ENV then
-    -- WIN needs " around the entire command and then " around each path
-    -- Example: ""C:\Users\Joshua\Desktop\Focus Points\focuspoints.lrdevplugin\bin\exiftool.exe" -a -u -sort "C:\Users\Joshua\Desktop\DSC_4636.NEF" > "C:\Users\Joshua\Desktop\DSC_4636-metadata.txt""
---  cmd = '""' .. exiftool .. '"' .. config ..  '"' .. configPath .. '"' .. options .. '"'.. path .. '" > "' .. metadataFileName .. '""'
     cmd = string.format(
-      '""%s" -config "%s" %s "%s" > "%s""',
-      exiftool, configPath, options, path, metadataFileName)
+      '""%s" -config "%s" %s -charset filename=UTF8 -@ "%s.args" > "%s""',
+      exiftool, configPath, options, metadataFileName, metadataFileName)
   else
     exiftool           = string.gsub(exiftool,           "'", singleQuoteWrap)
     configPath = string.gsub(configPath, "'", singleQuoteWrap)
@@ -226,7 +274,7 @@ local function getExifCmd(targetPhoto, includeGroupNames, metadataFileName)
   end
 
   Log.logDebug("ExifUtils", "ExifTool command: " .. cmd)
-  return cmd, metadataFileName
+  return cmd, metadataFileName, path
 end
 
 --[[----------------------------------------------------------------------------
@@ -243,9 +291,9 @@ function ExifUtils.readMetadata(targetPhoto, includeGroupNames)
   -- another metadata read.
   local metadataFileName = Utils.getTempFileName()
   ExifUtils.lastMetadataFileName = metadataFileName
-  local cmd, outputFileName = getExifCmd(targetPhoto, includeGroupNames, metadataFileName)
+  local cmd, outputFileName, photoPath = getExifCmd(targetPhoto, includeGroupNames, metadataFileName)
   if not cmd then return nil, outputFileName end
-  local rc = LrTasks.execute(cmd)
+  local rc = executeExifTool(cmd, outputFileName, photoPath)
 
   if rc ~= 0 then
     -- something went wrong

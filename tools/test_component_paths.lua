@@ -12,8 +12,14 @@ local function check(win, layout, dev, native, intel)
   _PLUGIN = {path = dev and 'A Test.lrdevplugin' or 'A Test.lrplugin'}
   local files, commands, reply = {}, {}, ''
   local noop = function() end
+  local args, closed
   local libs = {
-    LrFileUtils = {exists=function(path) return files[path] end, readFile=function() return reply end},
+    LrFileUtils = {exists=function(path) return files[path] end,
+      readFile=function(path)
+        if path == 'tmp/out.args' then assert(closed) return args end
+        return reply
+      end,
+      delete=function(path) assert(path == 'tmp/out.args') files[path] = nil return true end},
     LrPathUtils = {child=function(p,n) return p .. '/' .. n end, getStandardFilePath=function() return 'tmp' end},
     LrUUID = {generateUUID=function() return 'uuid' end},
     LrTasks = {pcall=pcall, execute=function(cmd)
@@ -54,11 +60,23 @@ local function check(win, layout, dev, native, intel)
   local ok, why, path = p.getImageMagickAvailability()
   assert(ok == (native and not intel), tostring(why))
   if ok then assert(path==im) end
-  local e = assert(loadstring(source('ExifUtils')))()
+  local loader = assert(loadstring(source('ExifUtils')))
+  local function openArgs(path, mode)
+    assert(win and path == 'tmp/out.args' and mode == 'wb' and not files[path])
+    files[path], closed = 'file', false
+    return {
+      write=function(_, ...) args = table.concat({...}) return true end,
+      close=function() closed = true return true end,
+    }
+  end
+  setfenv(loader, setmetatable({io={open=openArgs}}, {__index=_G}))
+  local e = loader()
   local photo = {getRawMetadata=function() return 'a b.jpg' end}
   e.readMetadata(photo,true)
+  if win then assert(closed and args == 'a b.jpg\n' and not files['tmp/out.args']) end
   assert(commands[#commands]:find(ex,1,true) and commands[#commands]:find('ExifTool.config',1,true))
   e.getBinaryValue(photo,'RollAngle')
+  assert(not files['tmp/out.args'])
   assert(commands[#commands]:find(ex,1,true) and commands[#commands]:find('-b -RollAngle',1,true))
   local mask = source('FocusMask')
   local body = mask:sub(assert(mask:find('local function readJpegDimensionsWithExifTool',1,true)),
