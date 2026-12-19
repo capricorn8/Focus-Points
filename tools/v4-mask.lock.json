@@ -1,0 +1,150 @@
+{
+  "components": {
+    "macos-exiftool": {
+      "compatibility": "13.66",
+      "component_id": "exiftool-macos-perl",
+      "configuration": "13.66",
+      "distribution_sha256": "ae4dfaa73b2a8840ae8a7b0304988eb02404ce4503a0709ae8ba846e242f53c1",
+      "family": "ExifTool",
+      "payload_sha256": "be9c8de50a16c122b19737d3793db9c4b8846aaaa6443f75ad358e3b405e3acc",
+      "platform": "macos-perl",
+      "source": {
+        "archive_sha256": "be9c8de50a16c122b19737d3793db9c4b8846aaaa6443f75ad358e3b405e3acc",
+        "filename": "Image-ExifTool-13.66.tar.gz",
+        "version": "13.66"
+      },
+      "source_kind": "upstream",
+      "transformations": [
+        "perl-subtree"
+      ]
+    },
+    "macos-focusmask": {
+      "compatibility": {
+        ".github/workflows/build-focusmask-macos-arm64.yml": "348ede33289827d3541302c9067519bcb3f66da8",
+        "focuspoints.lrplugin/FocusMaskResize.py": "ad2b707c492eae5b111abd11c15dde437fb48a88",
+        "focuspoints.lrplugin/assets/imgs/center/green/normal.png": "35b9bcbd3924100957494c3fd6e464b0b58e9c0d",
+        "focuspoints.lrplugin/assets/imgs/corner/blue/normal_90.png": "1128d58617de771cd59d94481ebe4d62e039e8fa",
+        "focuspoints.lrplugin/assets/imgs/corner/grey/normal_0.png": "bc29822acbbee028ca701fddfff3aeee7f2fc209",
+        "focuspoints.lrplugin/assets/imgs/corner/red/normal_fat_0.png": "731e2d3ab4c48800c6d931f2d14ecf390a763121",
+        "focuspoints.lrplugin/assets/imgs/corner/yellow/normal_270.png": "b1972743e97bbfc3e0031b88e82e99101ec184ec",
+        "focuspoints.lrplugin/build/macos-arm64/build.sh": "b22d1fbfa81ae1f8207538a3e556d8918dd810cd",
+        "focuspoints.lrplugin/build/macos-arm64/requirements.lock": "c65ff0d7a9e0e646a6811b3380cb6e44f0269f70"
+      },
+      "component_id": "focusmask-macos-arm64",
+      "configuration": "original",
+      "distribution_sha256": "8bf7698154abe0944641b8ea7f4f7bf173e44d479d1ac43af9a35177ce39af8f",
+      "family": "FocusMaskProcessor",
+      "payload_sha256": "8bf7698154abe0944641b8ea7f4f7bf173e44d479d1ac43af9a35177ce39af8f",
+      "platform": "macos-arm64",
+      "source": {
+        "archive_sha256": "fab6fb1613fffa6d699c1c02d576ec7b9e172507087c7e4cd8519d6a25739f44",
+        "artifact_id": 17024150755,
+        "artifact_name": "FocusMaskProcessor-macos-arm64-macos15",
+        "attempt": 2,
+        "commit": "8411c34a6cffd9bc1261c244622463a79bfadb10",
+        "run_id": "49842630103",
+        "variant": null
+      },
+      "source_kind": "actions",
+      "transformations": []
+    },
+    "macos-imagemagick": {
+      "compatibility": {
+        ".github/workflows/build-imagemagick-macos-arm64.yml": "1718678e1ce47be6e06a0a8dc903357d67f0d139",
+        "focuspoints.lrplugin/build/imagemagick-macos-arm64/build.sh": "a6fd78ff3a647b2206881f9e5f8b7a4d43d1f01c"
+      },
+      "component_id": "imagemagick-macos-arm64",
+      "configuration": "original",
+      "distribution_sha256": "c42ea75c829ae911f1fe65d550176a0fdeb6ababc6741ba4a2957eeb78ca42c0",
+      "family": "ImageMagick",
+      "payload_sha256": "c42ea75c829ae911f1fe65d550176a0fdeb6ababc6741ba4a2957eeb78ca42c0",
+      "platform": "macos-arm64",
+      "source": {
+        "archive_sha256": "dee381d4db79b732596a0569d457950e1d6394b6d5ada2d2e0bc914f3fa34349",
+        "artifact_id": 16741377075,
+        "artifact_name": "ImageMagick-macos-arm64-macos15",
+        "attempt": 1,
+        "commit": "f051e46d0e35fc552ffe24eb1fb0f11a1ca36a06",
+        "run_id": "49268036957",
+        "variant": null
+      },
+      "source_kind": "actions",
+      "transformations": []
+    },
+    "windows-exiftool": {
+      "compatibility": "13.66",
+      "component_id": "exiftool-windows-x86_64",
+      "configuration": "13.66",
+      "distribution_sha256": "a9c0b7dc5a744cdaf19fa2c76b2733eb305022a47e7a3e0c7d984c08df6e6796",
+      "family": "ExifTool",
+      "payload_sha256": "b9c8cefa6884698f645bca9f676596c9f06840b25261f43f32dd2b823856788c",
+      "platform": "windows-x86_64",
+      "source": {
+        "archive_sha256": "b9c8cefa6884698f645bca9f676596c9f06840b25261f43f32dd2b823856788c",
+        "filename": "exiftool-13.66_64.zip",
+        "version": "13.66"
+      },
+      "source_kind": "upstream",
+      "transformations": [
+        "rename-launcher"
+      ]
+    },
+    "windows-focusmask": {
+      "compatibility": {
+        ".github/workflows/build-focusmask-windows-x86_64.yml": "7fe7234debca34a18d60e9f320b3767c37d9f942",
+        "focuspoints.lrplugin/FocusMaskResize.py": "ad2b707c492eae5b111abd11c15dde437fb48a88",
+        "focuspoints.lrplugin/assets/imgs/center/green/normal.png": "35b9bcbd3924100957494c3fd6e464b0b58e9c0d",
+        "focuspoints.lrplugin/assets/imgs/corner/blue/normal_90.png": "1128d58617de771cd59d94481ebe4d62e039e8fa",
+        "focuspoints.lrplugin/assets/imgs/corner/grey/normal_0.png": "bc29822acbbee028ca701fddfff3aeee7f2fc209",
+        "focuspoints.lrplugin/assets/imgs/corner/red/normal_fat_0.png": "731e2d3ab4c48800c6d931f2d14ecf390a763121",
+        "focuspoints.lrplugin/assets/imgs/corner/yellow/normal_270.png": "b1972743e97bbfc3e0031b88e82e99101ec184ec",
+        "focuspoints.lrplugin/build/windows-x86_64/build.ps1": "03232b8300ba2ea4daeb9c8ca281739e6712f974",
+        "focuspoints.lrplugin/build/windows-x86_64/requirements.lock": "49fb88bb6c1ddfc1e997c04c1c3500c9792d2b5d"
+      },
+      "component_id": "focusmask-windows-x86_64",
+      "configuration": "original",
+      "distribution_sha256": "7b92e7aa28c2799cd81446d5ae191cb3a5eba217981cb0fc4f010501c6ad3b7d",
+      "family": "FocusMaskProcessor",
+      "payload_sha256": "7b92e7aa28c2799cd81446d5ae191cb3a5eba217981cb0fc4f010501c6ad3b7d",
+      "platform": "windows-x86_64",
+      "source": {
+        "archive_sha256": "dbe6509ace82ab36e7f1777f8068a7874029be8b10df7bf8fa4ba41b62b219e3",
+        "artifact_id": 16804066993,
+        "artifact_name": "FocusMaskProcessor-windows-x86_64-windows2022",
+        "attempt": 1,
+        "commit": "c864f8dba0e92f7e5127b6ec0eb4572db0165972",
+        "run_id": "49381594370",
+        "variant": null
+      },
+      "source_kind": "actions",
+      "transformations": []
+    },
+    "windows-imagemagick": {
+      "compatibility": {
+        ".github/workflows/build-imagemagick-windows-x86_64.yml": "ce70473117b3b1d141e69a911fbd4ce037693d1f",
+        "focuspoints.lrplugin/build/imagemagick-windows-x86_64/build.ps1": "8505a93b4df5d7c038a87a28c87920d7c489ddfb"
+      },
+      "component_id": "imagemagick-windows-x86_64",
+      "configuration": "D-system",
+      "distribution_sha256": "f8e0ebd0b817fbef549ef79ad41e1e6641a26560d61b986acb8c8e9ce855aab1",
+      "family": "ImageMagick",
+      "payload_sha256": "0fe647f4cf98bc4c64ca8b52dfadcefcb008ef5b7acfdd889c25dc54f3dabc3d",
+      "platform": "windows-x86_64",
+      "source": {
+        "archive_sha256": "4f9e615aeda1bb6b0d51cc3ea21c6827d3e79cc8846cbba9df491b4ce7666df7",
+        "artifact_id": 16913689441,
+        "artifact_name": "ImageMagick-windows-x86_64-D",
+        "attempt": 1,
+        "commit": "a56abef3c6e5f6b27f8936c4f12742dd344ac74a",
+        "run_id": "49613968266",
+        "variant": "D"
+      },
+      "source_kind": "actions",
+      "transformations": [
+        "omit:bin/vcomp140.dll"
+      ]
+    }
+  },
+  "layout": 2,
+  "schema": 1
+}
