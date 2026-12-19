@@ -2,9 +2,9 @@
 
 Layout 2 is active. Run `python -B tools/package_v4_mask.py package --source-revision REV --platform combined --output PATH.zip` with a committed revision and the qualified offline cache. The default is combined. Use windows or macos for a single platform. --locked is optional and forbids explicit run IDs. Missing or invalid locks fail closed.
 
-The Git bin tree is a historical reference. Never install this checkout directly. Package from common Git sources and the selected locked components in a fresh tree. Windows development keeps both ExifTool projections and D-system locally, with the existing Python processor fallback when no bundled processor is installed. No development selector overrides are needed.
+The local focuspoints.lrplugin/bin/ directory is ignored. A fresh checkout contains no external distributions. Install the packaged plugin. Never overlay historical bin/exiftool and layout 2 bin/ExifTool on case-insensitive filesystems. Package from common Git sources and the selected locked components in a fresh tree. Windows development keeps both ExifTool projections and D-system locally, with the existing Python processor fallback when no bundled processor is installed. No development selector overrides are needed.
 
-For historical combined sources only, supply --windows-run-id, --macos-run-id and --imagemagick-run-id together with the historical revision. Do not run the legacy Actions packaging workflow against layout 2 until separately migrated.
+For historical combined sources only, supply --windows-run-id, --macos-run-id and --imagemagick-run-id together with the historical revision. The obsolete layout 1 packaging workflow was removed. Use the local packager for layout 2. Historical reconstruction requires the original Git revision and matching cache entries.
 
 ## Descriptor contract
 
@@ -31,6 +31,12 @@ The committed tools/v4-mask.lock.json belongs to the selected Git revision. No s
 
 ## Historical production benchmark
 
-verify-baseline reads all 16 historical blobs using imagemagick-baseline.json and validates names, modes, object IDs, lengths and SHA-256. The Git clone must contain commit 44f40b61ec9eaae1fb301c02ce3a849f7dd3c74c. A shallow checkout must explicitly obtain this revision before use. Before removing the old tree, have CI write baseline_files(repo_root) to a fresh temporary directory using each returned name and raw bytes. Pass its magick.exe via -BaselineExecutable to build.ps1. Compare-Baseline will use this path for formats, delegates, rendering and timings. Keep all companions together. P2 leaves the current script default and experimental workflow unchanged.
+verify-baseline reads all 16 historical blobs using imagemagick-baseline.json and validates names, modes, object IDs, lengths and SHA-256. The Git clone must contain commit 44f40b61ec9eaae1fb301c02ce3a849f7dd3c74c. A shallow checkout must explicitly obtain this revision before use. For the experimental Windows benchmark, materialize the verified baseline outside the checkout. From the repository root in PowerShell, use a fresh destination.
+
+~~~powershell
+python -B -c "import sys,tempfile,pathlib; sys.path.insert(0,'tools'); import package_v4_mask as p; files=p.baseline_files(pathlib.Path.cwd()); d=pathlib.Path(tempfile.mkdtemp()); [(d/n).write_bytes(b) for n,b in files.items()]; print(d/'magick.exe')"
+~~~
+
+Pass the printed path via -BaselineExecutable to build.ps1 and keep the companions together. The pinned Windows experimental build workflow still expects the removed flat baseline by default. Use the original build revision for that workflow until it is separately updated. Local packaging does not run this benchmark.
 
 Run python -B tools/test_package_v4_mask.py and the Lua 5.1 script tools/test_component_paths.lua from the repository root. The latter uses SDK mocks.
