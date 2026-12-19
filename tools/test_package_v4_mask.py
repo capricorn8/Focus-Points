@@ -722,10 +722,11 @@ class InfrastructureTests(unittest.TestCase):
             with self.assertRaises(package.PackageError):
                 package.check_lock_inputs(None, COMMIT, lock, "macos")
 
-    def test_no_activation(self):
+    def test_historical_single_platform_rejected(self):
         for target in ("macos","windows"):
             with self.assertRaisesRegex(package.PackageError, "disabled"):
-                package.command_package(argparse.Namespace(platform=target), None, None)
+                package.command_package(argparse.Namespace(platform=target, windows_run_id="1",
+                                                          macos_run_id="2", imagemagick_run_id="3"), None, None)
         plan = package.PackagePlan()
         plan.add("bin/test", "file", 0o644)
         with self.assertRaises(package.PackageError):
@@ -830,6 +831,26 @@ class LockedPackageTests(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = pathlib.Path(temp.name).resolve()
+
+    def test_default_is_locked_for_all_targets(self):
+        for target in package.TARGETS:
+            args = package.build_parser().parse_args(["package", "--platform", target, "--source-revision", COMMIT,
+                                                      "--output", str(self.root / "test.zip")])
+            with mock.patch.object(package, "resolve_git_commit", return_value=COMMIT), \
+                    mock.patch.object(package, "prepare_locked", side_effect=package.PackageError("selected")) as plan:
+                with self.assertRaisesRegex(package.PackageError, "selected"):
+                    package.command_package(args, self.root, self.root / "cache")
+                self.assertEqual(plan.call_args.args[3], target)
+            self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_legacy_rejects_active_source(self):
+        args = package.build_parser().parse_args(["package", "--windows-run-id", "1", "--macos-run-id", "2",
+                                                  "--imagemagick-run-id", "3"])
+        with mock.patch.object(package, "resolve_git_commit", return_value=COMMIT), \
+                mock.patch.object(package, "git_tree_records", return_value={"PlatformUtils.lua": {}}), \
+                mock.patch.object(subprocess, "check_output", return_value=b"local activeLayout = 2"):
+            with self.assertRaisesRegex(package.PackageError, "layout 2 source"):
+                package.command_package(args, self.root, self.root / "cache")
 
     def test_explicit_revision_and_no_mixed_selection(self):
         for args in ([], ["--source-revision", COMMIT, "--windows-run-id", "123"]):

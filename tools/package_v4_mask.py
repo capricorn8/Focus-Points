@@ -2492,13 +2492,15 @@ def prepare_locked(repo, commit, cache, platform, stage):
 
 def command_package(args, repo_root: Path, cache_root: Path) -> None:
     platform = getattr(args, "platform", "combined")
-    locked = getattr(args, "locked", False)
+    # Only explicit historical run IDs select the legacy packaging path.
+    run_ids = (args.windows_run_id, args.macos_run_id, args.imagemagick_run_id)
+    locked = getattr(args, "locked", False) or not any(value is not None for value in run_ids)
     if locked:
-        if not args.source_revision or any((args.windows_run_id, args.macos_run_id, args.imagemagick_run_id)):
+        if not args.source_revision or any(value is not None for value in run_ids):
             fail("Locked packaging requires an explicit source revision and no run IDs")
     elif platform != "combined":
         fail("Single-platform release packaging is disabled until layout 2 is qualified")
-    elif not all((args.windows_run_id, args.macos_run_id, args.imagemagick_run_id)):
+    elif not all(run_ids):
         fail("Historical layout 1 requires all three run IDs")
     package_time = capture_package_timestamp()
     source_commit = resolve_git_commit(repo_root, args.source_revision or "HEAD")
@@ -2523,6 +2525,13 @@ def command_package(args, repo_root: Path, cache_root: Path) -> None:
                          selector_sha256=plan.entries["focuspoints.lrplugin/PlatformUtils.lua"]["sha256"])
             return emit_package(output, source_commit, package_time, plan, {}, extra)
 
+    # Pre-P2 revisions may have no selector. Never pair layout 2 code with layout 1 files.
+    selector = "focuspoints.lrplugin/PlatformUtils.lua"
+    if selector.split("/")[-1] in git_tree_records(repo_root, source_commit):
+        code = subprocess.check_output(["git", "cat-file", "blob", source_commit + ":" + selector],
+                                       cwd=repo_root)
+        if b"local activeLayout = 2" in code.splitlines():
+            fail("Historical run IDs cannot package layout 2 source")
     selected = {
         "windows-focusmask": args.windows_run_id,
         "macos-focusmask": args.macos_run_id,
@@ -2676,7 +2685,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     add_cache_arg(packager)
     packager.add_argument("--platform", choices=TARGETS, default="combined")
-    packager.add_argument("--locked", action="store_true", help="Use the committed layout 2 lock offline.")
+    packager.add_argument("--locked", action="store_true", help="Require the committed lock (default without historical run IDs).")
     packager.add_argument("--windows-run-id", metavar="RUN_ID",
                           help="Cached Windows Focus Mask Processor workflow run ID.")
     packager.add_argument("--macos-run-id", metavar="RUN_ID",

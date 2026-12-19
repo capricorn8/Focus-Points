@@ -32,7 +32,7 @@ local function check(win, layout, dev, native, intel)
   local modules = {GlobalDefs={DEBUG=dev},Log={logError=noop,logInfo=noop,logDebug=noop,logWarn=noop},
                    Utils={getTempFileName=function() return 'tmp/out' end}}
   require = function(name) return modules[name] or {} end
-  local code, replacements = source('PlatformUtils'):gsub('local activeLayout = 1','local activeLayout = '..layout)
+  local code, replacements = source('PlatformUtils'):gsub('local activeLayout = 2','local activeLayout = '..layout)
   assert(replacements == 1)
   local p = assert(loadstring(code))()
   modules.PlatformUtils = p

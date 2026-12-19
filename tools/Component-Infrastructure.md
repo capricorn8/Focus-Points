@@ -1,6 +1,10 @@
-# V4 Mask component infrastructure (P2)
+# V4 Mask component infrastructure
 
-Layout 1 remains active. Run the existing package command with the three historical run IDs. Combined is the default. Single-platform output fails before opening the cache. Neither new imports nor production layout 2 are enabled.
+Layout 2 is active. Run `python -B tools/package_v4_mask.py package --source-revision REV --platform combined --output PATH.zip` with a committed revision and the qualified offline cache. The default is combined. Use windows or macos for a single platform. --locked is optional and forbids explicit run IDs. Missing or invalid locks fail closed.
+
+The Git bin tree is a historical reference. Never install this checkout directly. Package from common Git sources and the selected locked components in a fresh tree. Windows development keeps both ExifTool projections and D-system locally, with the existing Python processor fallback when no bundled processor is installed. No development selector overrides are needed.
+
+For historical combined sources only, supply --windows-run-id, --macos-run-id and --imagemagick-run-id together with the historical revision. Do not run the legacy Actions packaging workflow against layout 2 until separately migrated.
 
 ## Descriptor contract
 
@@ -16,14 +20,14 @@ Paths follow bin/<family>/<platform>. Existing TARs already contain the platform
 
 ## Lock schema 1
 
-The future tools/v4-mask.lock.json belongs to the selected Git revision. No self-referential commit field is necessary. The only example is fixtures/synthetic-layout2.json. Its placeholder identities are for tests only. Never copy it into production. No lock is required for historical releases.
+The committed tools/v4-mask.lock.json belongs to the selected Git revision. No self-referential commit field is necessary. A synthetic example is fixtures/synthetic-layout2.json. Its placeholder identities are for tests only. Never copy it into production. No lock is required for historical releases.
 
 - Root contains integer schema 1, integer layout 2 and components keyed by exactly the six descriptor keys. Duplicate, unknown and missing keys fail.
 - Each pin repeats family, platform, component_id and source_kind. payload_sha256 identifies the verified cache payload (directory tree digest or retained archive digest). distribution_sha256 identifies its release representation under the same policy. Unchanged payloads retain the same digest. Hashes are lowercase 64-digit hex. configuration and ordered transformations must match the descriptor exactly.
 - Actions source contains run_id (decimal string), attempt and artifact_id (positive integers), artifact_name, commit, variant (null for original components), archive_sha256 of the outer artifact. Repository and branch follow the packager constants. compatibility maps the exact input paths to Git blob IDs. Never infer attempt 1 from an old manifest lacking it. Obtain verified evidence before pinning.
 - Upstream source contains version 13.66, filename and archive_sha256. compatibility is the exact version. Windows rename-launcher preserves its full companion tree. Mac perl-subtree retains the script, lib and notices. No Actions provenance fields belong here.
-- D-system means Build 8 D, OpenMP plus JPEG SIMD, with precisely omit:bin/vcomp140.dll in the release view. D-bundled retains it. B has JPEG SIMD without OpenMP. Plan C is D-system, distinct from experimental build variant C. P2 validates policy only. No omission, distribution approval or substitution is performed.
-- check-lock --source-revision REV --platform windows|macos|combined validates the committed lock and selected input blobs offline. This does not authenticate archives. locked_plan accepts a callback yielding already verified pins for one selected key. Require exactly one full match. Do not mix explicit IDs with locks. Only selected keys reach the cache. New format adapters and ZIP emission remain gated.
+- D-system means Build 8 D, OpenMP plus JPEG SIMD, with precisely omit:bin/vcomp140.dll in the release view. D-bundled retains it. B has JPEG SIMD without OpenMP. Plan C is D-system, distinct from experimental build variant C. The packager verifies D and omits only the specified DLL.
+- check-lock --source-revision REV --platform windows|macos|combined validates the committed lock and selected input blobs offline. This does not authenticate archives. locked_plan accepts a callback yielding already verified pins for one selected key. Require exactly one full match. Do not mix explicit IDs with locks. Only selected keys reach the cache. The package command authenticates and stages the selected payloads before ZIP validation and publication.
 
 ## Historical production benchmark
 

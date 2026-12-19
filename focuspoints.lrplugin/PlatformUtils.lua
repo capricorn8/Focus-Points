@@ -56,7 +56,7 @@ local function componentExists(path)
 end
 
 -- This source revision selects one layout. Never probe the other layout.
-local activeLayout = 1
+local activeLayout = 2
 local processorPaths = {
   windows = 'FocusMaskProcessor/windows-x86_64/FocusMaskProcessor.exe',
   macos = 'FocusMaskProcessor/macos-arm64/FocusMaskProcessor',
