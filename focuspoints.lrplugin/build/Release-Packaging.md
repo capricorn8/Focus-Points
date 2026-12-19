@@ -2,22 +2,13 @@
 
 ## 1. Prepare the release
 
-- Complete development and regression testing.
-- Update the plugin version and release documentation.
-- Synchronize the Lightroom development plugin with the Git repository.
-- Commit and push all release-related changes to the release branch (currently `v4_mask`).
+For Lua-only changes, update the plugin version and notes, review the intended source diff and commit on the release branch. No component rebuild or push is needed. Use a clean checkout. Never synchronize the development bin tree into Git.
+
+For an upstream update see [Updating ExifTool](Updating-ExifTool.md). ExifTool updates require two verified upstream projections and a reviewed lock change. Leave the lock unchanged for routine source releases.
 
 ## 2. Determine which components need rebuilding
 
-The following binary components are built independently through GitHub Actions:
-
-| Component | Build workflow |
-|---|---|
-| Windows Focus Mask Processor | Build Focus Mask Processor (Windows x86-64) |
-| macOS Focus Mask Processor | Build Focus Mask Processor (macOS ARM64) |
-| macOS ImageMagick | Build ImageMagick (macOS ARM64) |
-
-Previously generated build artifacts can be reused as long as their build-relevant inputs remain unchanged and the artifacts have not expired.
+The offline packer uses the six pins in tools/v4-mask.lock.json. Only the selected platform's components are read. The four native distributions originate from independent builds. The locked archives in the Official Release Cache remain usable after Actions retention expires.
 
 ### Rebuild requirements
 
@@ -32,9 +23,9 @@ Previously generated build artifacts can be reused as long as their build-releva
 | Focus Mask build workflow | Corresponding Focus Mask Processor |
 | Marker assets bundled with the Focus Mask Processor | Both Focus Mask processors |
 | macOS ImageMagick build script or workflow | macOS ImageMagick |
-| Packaging workflow | None |
+| Windows ImageMagick build script or workflow | Windows ImageMagick |
 
-The packaging workflow automatically verifies component compatibility by comparing the Git content of build-relevant files. Identical commit SHAs are not required.
+The local packer automatically verifies component compatibility by comparing the Git content of build-relevant files. Identical commit SHAs are not required.
 
 ## 3. Build components if necessary
 
@@ -52,7 +43,7 @@ The run ID is the numeric identifier at the end of the workflow run's URL, not t
 
 **Important:** Use `Run workflow` to build the latest revision. `Re-run all jobs` repeats the build using the original commit.
 
-Component artifacts are retained for 30 days. Expired artifacts require a new build.
+Preserve original archives and provenance before expiration. New builds need separate verification, cache admission and lock review. A run ID alone cannot update a locked release. For the experimental Windows ImageMagick baseline see [Component Infrastructure](../../tools/Component-Infrastructure.md).
 
 ### macOS Focus Mask Processor signatures
 
@@ -76,44 +67,34 @@ Evaluate that separately on the acceptance-test Mac.
 
 ## 4. Generate the release package
 
-1. Open the repository's `Actions` tab.
-2. Select the combined packaging workflow.
-3. Click `Run workflow`.
-4. Select the release branch (`v4_mask`).
-5. Enter the three component workflow run IDs:
-   - `windows_run_id`
-   - `macos_run_id`
-   - `imagemagick_run_id`
-6. Start the workflow.
+On the Windows development host use Git, Python 3.12 and the populated D:\GitHub\Focus-Points-ReleaseCache. From the repository root in Take Command / TCC use the Windows batch interpreter explicitly. In cmd.exe the cmd.exe /d /c prefix is optional. Run either command or both without changing HEAD.
 
-The packaging workflow automatically:
+~~~bat
+cmd.exe /d /c tools\Package-Windows.bat M0.5
+cmd.exe /d /c tools\Package-macOS.bat M0.5
+~~~
 
-- Checks the validity and compatibility of all component artifacts.
-- Retrieves the plugin source from the selected branch revision.
-- Assembles the combined Windows and macOS distribution.
-- Excludes development files and documentation.
-- Preserves macOS executable permissions and symbolic links.
-- Validates the package contents.
-- Creates and verifies the release ZIP file.
+M0.5 is an example label. Supply the part after Focus-Points-V4-PRE- without extension or platform. It names the files only. Check the actual plugin version before committing. Each launcher requires a clean working tree, resolves the full HEAD and runs the existing locked packer. It stages outside the cache in TEMP, then stores the verified ZIP and adjacent .zip.manifest.json in D:\GitHub\Focus-Points-ReleaseCache\releases using the packer's exclusive publication helper.
 
-If a component is incompatible, the workflow identifies the affected component and the build inputs that have changed. Rebuild that component and repeat the packaging workflow with the new run ID.
+- Focus-Points-V4-PRE-M0.5-Windows.zip
+- Focus-Points-V4-PRE-M0.5-macOS.zip
+
+Check the final paths and exit status. An existing ZIP or manifest blocks that target. Inspect any existing pair before retrying. Never overwrite an earlier release. For a combined package use the standard CLI with a fresh external output path and archive both files together after validation.
+
+~~~bat
+python -B tools\package_v4_mask.py package --locked --source-revision HEAD --platform combined --output C:\workspace\Focus-Points-V4-PRE-M0.5.zip
+~~~
 
 ## 5. Validate the release package
 
-- Download the artifact generated by the packaging workflow.
-- Extract the release ZIP file from the downloaded GitHub Actions artifact.
-- Verify the package contents and version information.
-- Install and test the packaged plugin in Lightroom Classic.
-- Complete platform-specific testing as appropriate.
-
-Do not extract and repackage the release ZIP on Windows, as this may compromise macOS executable permissions and symbolic links.
+Check the manifest source_commit_sha against git rev-parse HEAD, target, ZIP hash and plugin version. Test the original package in Lightroom Classic on the intended platform. Windows packaging cannot confirm native Mac execution or Gatekeeper acceptance. Never extract and repackage a Mac ZIP on Windows.
 
 ## 6. Publish the release
 
 1. Create a GitHub Release targeting the packaged source revision.
 2. Assign the appropriate version tag.
 3. Add the release title and release notes.
-4. Attach the original release ZIP file generated by the packaging workflow.
+4. Attach the original release ZIP file generated by the local packer.
 5. Mark the release as a pre-release if applicable.
 6. Publish the release.
 
