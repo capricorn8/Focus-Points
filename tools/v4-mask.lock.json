@@ -31,8 +31,8 @@
         "focuspoints.lrplugin/build/macos-arm64/requirements.lock": "c65ff0d7a9e0e646a6811b3380cb6e44f0269f70"
       },
       "component_id": "focusmask-macos-arm64",
-      "configuration": "original",
-      "distribution_sha256": "8bf7698154abe0944641b8ea7f4f7bf173e44d479d1ac43af9a35177ce39af8f",
+      "configuration": "developer-id",
+      "distribution_sha256": "e5efdd03552fab005b70be5751a958bab568e38f0c7cae5ef11e7474cadbfd95",
       "family": "FocusMaskProcessor",
       "payload_sha256": "8bf7698154abe0944641b8ea7f4f7bf173e44d479d1ac43af9a35177ce39af8f",
       "platform": "macos-arm64",
@@ -46,7 +46,9 @@
         "variant": null
       },
       "source_kind": "actions",
-      "transformations": []
+      "transformations": [
+        "select:developer-id-tar"
+      ]
     },
     "macos-imagemagick": {
       "compatibility": {

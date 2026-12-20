@@ -142,7 +142,7 @@ def component_catalog():
         dirs = [name for name in required if name == "_internal" or name.endswith("ImageMagick-7")]
         spec = descriptor(family, platform, "actions", old["payload_format"],
                           [x for x in required if x not in dirs], dirs, {"original": ()})
-        if key == "macos-imagemagick":
+        if key in ("macos-focusmask", "macos-imagemagick"):
             spec["configurations"]["developer-id"] = ("select:developer-id-tar",)
         spec.update(old)
         catalog[key] = spec
@@ -2270,7 +2270,7 @@ def project_exiftool(key, version, blob):
         prefix = ""
         for part in name.split("/"):
             if (re.search(r'[<>:"|?*\x00-\x1f]|[. ]$', part)
-                    or re.fullmatch(r"(?i)(?:con|prn|aux|nul|com[1-9Ã‚Â¹Ã‚Â²Ã‚Â³]|lpt[1-9Ã‚Â¹Ã‚Â²Ã‚Â³]|conin\$|conout\$)",
+                    or re.fullmatch(r"(?i)(?:con|prn|aux|nul|com[1-9Ãƒâ€šÃ‚Â¹Ãƒâ€šÃ‚Â²Ãƒâ€šÃ‚Â³]|lpt[1-9Ãƒâ€šÃ‚Â¹Ãƒâ€šÃ‚Â²Ãƒâ€šÃ‚Â³]|conin\$|conout\$)",
                                     part.split(".")[0].rstrip())):
                 fail(f"Unsafe ExifTool path: {name}")
             prefix = (prefix + "/" + part).lstrip("/")
@@ -2375,28 +2375,37 @@ def exiftool_payload(entry, key, record):
     return pin, inventory, data
 
 
-def signed_imagemagick(cache, original, requested):
+def signed_macos_component(cache, key, original, requested):
     """Select an admitted derivative only after authenticating the original Actions entry."""
+    family = CATALOG[key]["family"]
     digest = requested["distribution_sha256"]
     _digest(digest)
-    entry = cache / "components/ImageMagick/macos-arm64-signed" / digest
+    entry = cache / "components" / family / "macos-arm64-signed" / digest
     if entry.resolve() != entry or not entry.is_dir():
-        fail("Missing or redirected signed ImageMagick entry")
-    filename = "ImageMagick-macos-arm64-signed.tar.gz"
-    if {i["path"] for i in windows_payload_inventory(entry)} != {
-            "manifest.json", "payload", "payload/" + filename}:
-        fail("Unexpected signed ImageMagick cache contents")
+        fail(f"Missing or redirected signed {family} entry")
+    filename = family + "-macos-arm64-signed.tar.gz"
+    expected = {"manifest.json", "payload", "payload/" + filename}
+    if key == "macos-focusmask":
+        expected.add("evidence.zip")
+    if {i["path"] for i in windows_payload_inventory(entry)} != expected:
+        fail(f"Unexpected signed {family} cache contents")
     raw = (entry / "manifest.json").read_bytes()
-    if im_hash(raw) != "c8c1dcfc433360db36f1cfd4f0227f984349b93f74018f511fbdc0ad72410636":
-        fail("Signed ImageMagick admission receipt mismatch")
+    receipts = {
+        "macos-imagemagick": "c8c1dcfc433360db36f1cfd4f0227f984349b93f74018f511fbdc0ad72410636",
+        "macos-focusmask": "97d4c37c9e5092edeab8c85b30a75a605b318b97ac968988e1674238744439a6",
+    }
+    if im_hash(raw) != receipts[key]:
+        fail(f"Signed {family} admission receipt mismatch")
     record = json.loads(raw, object_pairs_hook=_unique_json)
+    if key == "macos-focusmask":
+        check_digest(entry / "evidence.zip", record["evidence"]["sha256"])
     payload = record["payload"]
     if (record["origin"] != original or payload["sha256"] != digest or payload["filename"] != filename
-            or record["origin_manifest_sha256"] != ADMISSION["macos-imagemagick"][1]):
-        fail("Signed ImageMagick origin or archive conflict")
+            or record["origin_manifest_sha256"] != ADMISSION[key][1]):
+        fail(f"Signed {family} origin or archive conflict")
     archive = entry / "payload" / filename
     check_digest(archive, digest)
-    items = inspect_macos_tar(archive, COMPONENTS["macos-imagemagick"])
+    items = inspect_macos_tar(archive, COMPONENTS[key])
     compare_inventory(payload["inventory"], items, compare_modes=True)
     prefix = original["platform"] + "/"
     relative = [dict(i, path=i["path"].removeprefix(prefix)) for i in items
@@ -2495,8 +2504,8 @@ def locked_payload(cache, key, requested):
                      if i["path"] != spec["platform"]]
             data = entry / "payload" / payload["filename"]
         pin["distribution_sha256"] = payload["sha256"]
-        if key == "macos-imagemagick" and requested["configuration"] == "developer-id":
-            return signed_imagemagick(cache, pin, requested)
+        if key in ("macos-focusmask", "macos-imagemagick") and requested["configuration"] == "developer-id":
+            return signed_macos_component(cache, key, pin, requested)
     return pin, items, data
 
 
