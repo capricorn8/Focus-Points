@@ -171,7 +171,7 @@ local function createSession(photo)
     id = LrUUID.generateUUID(), photo = photo,
     tempPath = LrPathUtils.getStandardFilePath("temp"),
     resources = {}, activeWorkers = 0, closing = false,
-    derivedImages = {}, analysisMaps = {}, masks = {}, composites = {},
+    displayImages = {}, derivedImages = {}, analysisMaps = {}, masks = {}, composites = {},
     markerCompositeCache = {}, markerJobs = {},
     markerGeometryPrepared = false, markerGeometryReady = false,
     markerGeometryAvailable = false,
@@ -648,7 +648,7 @@ local function runOpenCvProcessor(session, arguments, expectedOutput, operation)
   if session.closing then error("Focus Mask session closed") end
   -- Only cache misses reach the external operation. Marker jobs have
   -- their own identity, since they can overlap an image update.
-  if session.onProcess and arguments[1] ~= "render-markers" then
+  if session.onProcess and arguments[1] ~= "render-markers" and operation ~= "display" then
     session.onProcess(PROCESS_CAPTION[arguments[1]])
   end
   traceUpdate(session, "execute begin " .. arguments[1])
@@ -796,7 +796,7 @@ local function cleanupTrackedResource(session, fileName)
     removeSessionResource(session, fileName)
     return true
   end
-  Log.logWarn("FocusMask", "Unable to clean temporary marker file " ..
+  Log.logWarn("FocusMask", "Unable to clean temporary file " ..
     tostring(fileName) .. ": " .. tostring(callOk and cleanupError or cleaned))
   return false
 end
@@ -979,59 +979,90 @@ local function generateMask(session, quality, method, responsePath,
   return maskPath
 end
 
+-- Windows uses the marker projection bounds for both inputs. Processing
+-- images and alpha maps remain immutable and keep their original cache keys.
+local function displayAsset(session, path, width, height)
+  if not WIN_ENV then return path end
+  local clock = import("LrDate").currentTime
+  local start = clock()
+  local w, h = session.displayWidth, session.displayHeight
+  local result, state = path, "direct"
+  if width ~= w or height ~= h then
+    result = session.displayImages[path]
+    state = "hit"
+    if not result or not LrFileUtils.exists(result) then
+      state = "miss"
+      result = LrPathUtils.child(session.tempPath,
+        "focusmask-" .. session.id .. "-display-" .. LrUUID.generateUUID() .. ".png")
+      addSessionResource(session, result)
+      local ok, err = LrTasks.pcall(runOpenCvProcessor, session,
+        { "resize", path, result, w, h }, result, "display")
+      if not ok then
+        cleanupTrackedResource(session, result)
+        error(err)
+      end
+      session.displayImages[path] = result
+    end
+  end
+  Log.logDebug("FocusMask", string.format(
+    "%s source=%dx%d analysis=%dx%d viewport=%dx%d supplied=%dx%d display=%s %.1fms",
+    session.id, session.sourceWidth, session.sourceHeight, width, height,
+    w, h, w, h, state, (clock() - start) * 1000))
+  return result
+end
+
 local function generateComposite(session, quality, method, imagePath, alphaPath,
-    width, height, sensitivity, opacityPercent)
+    width, height, sensitivity, opacityPercent, color, colorChange)
   local key = responseCacheKey(session, method, width, height) .. "-s"
     .. tostring(sensitivity) .. "-o" .. tostring(opacityPercent)
-  local cachedPath = session.composites[key]
-  if cachedPath then
-    local cacheValid = true
-    for _, colorName in ipairs(OVERLAY_COLOR_NAMES) do
-      if not cachedPath[colorName] or not LrFileUtils.exists(cachedPath[colorName]) then
-        cacheValid = false
-        break
-      end
+  local colors = WIN_ENV and { color } or OVERLAY_COLOR_NAMES
+  local compositePaths = session.composites[key] or {}
+  session.composites[key] = compositePaths
+  local valid = true
+  for _, name in ipairs(colors) do
+    if not compositePaths[name] or not LrFileUtils.exists(compositePaths[name]) then
+      valid = false
+      break
     end
-    if cacheValid then return cachedPath end
   end
+  if valid then return compositePaths end
 
-  -- Generate all palette variants together so later color changes only switch
-  -- the displayed path and never reload an image or invoke the processor.
-  local compositePaths, outputPaths = {}, {}
-  local arguments = { "composite", imagePath, alphaPath, quality,
-    opacityPercent / 100 }
-  for _, colorName in ipairs(OVERLAY_COLOR_NAMES) do
-    local colorKey = string.lower(colorName)
+  alphaPath = displayAsset(session, alphaPath, width, height)
+  if session.closing then return end
+  local arguments = { "composite", imagePath, alphaPath, quality, opacityPercent / 100 }
+  if WIN_ENV then
+    width, height = session.displayWidth, session.displayHeight
+    arguments[#arguments + 1] = color
+  end
+  local outputPaths = {}
+  for _, name in ipairs(colors) do
+    local suffix = colorChange and LrUUID.generateUUID() or key
     local outputPath = LrPathUtils.child(session.tempPath,
-      "focusmask-" .. session.id .. "-composite-" .. key .. "-" .. colorKey .. ".png")
-    compositePaths[colorName] = outputPath
+      "focusmask-" .. session.id .. "-composite-" .. suffix .. "-" .. string.lower(name) .. ".png")
     outputPaths[#outputPaths + 1] = outputPath
     arguments[#arguments + 1] = outputPath
     addSessionResource(session, outputPath)
   end
 
   local ok, output = LrTasks.pcall(runOpenCvProcessor, session,
-    arguments, outputPaths, "color compositing")
+    arguments, outputPaths, colorChange and "display" or "color compositing")
   if not ok then
-    for _, outputPath in pairs(compositePaths) do
-      local cleanupOk, cleaned = LrTasks.pcall(FocusMask.cleanup, outputPath)
-      if cleanupOk and cleaned then removeSessionResource(session, outputPath) end
-    end
+    for _, path in ipairs(outputPaths) do cleanupTrackedResource(session, path) end
     error(tostring(output))
   end
-  session.composites[key] = compositePaths
+  for i, name in ipairs(colors) do compositePaths[name] = outputPaths[i] end
   local metrics = processorMetrics(output)
   Log.logInfo("FocusMask", string.format(
     "Composite variants method=%s quality=%s dimensions=%dx%d sensitivity=%d opacity=%d%% colors=%d image_load=%ss compositing=%ss png_output_total=%ss",
     method, quality, width, height, sensitivity,
     opacityPercent,
-    #OVERLAY_COLOR_NAMES,
+    #colors,
     metrics.image_load_seconds or "n/a", metrics.compositing_seconds or "n/a",
     metrics.png_output_seconds or "n/a"))
   return compositePaths
 end
 
-local function getQualityMask(session, quality, method, sensitivity, opacityPercent, stage)
+local function getQualityMask(session, quality, method, sensitivity, opacityPercent, color, stage)
   if session.closing then return end
   local imagePath, width, height = getQualityImage(session, quality)
   if session.closing then return end
@@ -1044,8 +1075,10 @@ local function getQualityMask(session, quality, method, sensitivity, opacityPerc
     width, height, sensitivity)
   if session.closing then return end
   if stage and not stage(PROCESS_CAPTION["composite"]) then return end
+  imagePath = displayAsset(session, imagePath, width, height)
+  if session.closing then return end
   local compositePaths = generateComposite(session, quality, method,
-    imagePath, maskPath, width, height, sensitivity, opacityPercent)
+    imagePath, maskPath, width, height, sensitivity, opacityPercent, color)
   return imagePath, width, height, maskPath, compositePaths
 end
 
@@ -1274,7 +1307,9 @@ function FocusMask.showDialog(photo, markerInputs, viewerWidth, viewerHeight)
         if not pendingNotice then properties.noticeVisible = true end
       end
 
-      local function display(path)
+      local function display(path, initial)
+        if session.closing then return end
+        if initial and not WIN_ENV then properties.displayPath = path; return end
         trace("displayPath write")
         properties.displayPath = path
         trace("displayPath written")
@@ -1297,8 +1332,46 @@ function FocusMask.showDialog(photo, markerInputs, viewerWidth, viewerHeight)
         end
       end
 
+      local colorJobs = {}
       local function refreshDisplayedImage(initializeMarkers, continuation)
         if session.closing then return end
+        local variants, color = properties.compositePaths, properties.color
+        if WIN_ENV and properties.showMask and variants
+            and (not variants[color] or not LrFileUtils.exists(variants[color])) then
+          -- A palette belongs to one analysis, sensitivity and opacity.
+          -- Only publish if this palette and color are still selected.
+          markerJob = nil
+          local pending = colorJobs[variants] or {}
+          colorJobs[variants] = pending
+          if pending[color] then return end
+          pending[color] = true
+          local q, method, w, h = displayedQuality, displayedMethod, displayedWidth, displayedHeight
+          local image, mask = properties.imagePath, properties.maskPath
+          local sensitivity, opacity = displayedSensitivity, displayedOpacity
+          local function current()
+            return not session.closing and properties.compositePaths == variants
+              and properties.color == color and properties.showMask
+          end
+          local function clearPending()
+            pending[color] = nil
+            if not next(pending) then colorJobs[variants] = nil end
+          end
+          runWorker(session, function()
+            if not current() then clearPending(); return end
+            local ok, result = LrTasks.pcall(generateComposite, session, q, method,
+              image, mask, w, h, sensitivity, opacity, color, true)
+            clearPending()
+            if not current() then return end
+            if not ok then
+              notice("Color update failed: " .. tostring(result))
+              return
+            end
+            properties.compositePath = result[color]
+            refreshDisplayedImage()
+          end)
+          syncProgress()
+          return
+        end
         local baseImagePath = getBaseImagePath()
         if not baseImagePath then return end
 
@@ -1325,6 +1398,7 @@ function FocusMask.showDialog(photo, markerInputs, viewerWidth, viewerHeight)
         session.markerJobs[baseImagePath] = job
         markerJob = job
         local jobWidth, jobHeight = displayedWidth, displayedHeight
+        if WIN_ENV then jobWidth, jobHeight = session.displayWidth, session.displayHeight end
         runWorker(session, function()
           if not initializeMarkers and not session.closing then
             beginStage(job, PROCESS_CAPTION["render-markers"])
@@ -1399,7 +1473,7 @@ function FocusMask.showDialog(photo, markerInputs, viewerWidth, viewerHeight)
           local workerOk, resultPath, resultWidth, resultHeight, resultMask,
               resultComposites =
             LrTasks.pcall(getQualityMask, session, requestedQuality, requestedMethod,
-              requestedSensitivity, requestedOpacity)
+              requestedSensitivity, requestedOpacity, properties.color)
           trace("quality/sensitivity result ok=" .. tostring(workerOk))
           local updateOk, updateError = LrTasks.pcall(function()
             if not session.closing then
@@ -1510,7 +1584,7 @@ function FocusMask.showDialog(photo, markerInputs, viewerWidth, viewerHeight)
             local workerOk, compositePaths = LrTasks.pcall(generateComposite,
               session, displayedQuality, displayedMethod, properties.imagePath,
               properties.maskPath, displayedWidth, displayedHeight,
-              displayedSensitivity, requestedOpacity)
+              displayedSensitivity, requestedOpacity, properties.color)
             trace("opacity result ok=" .. tostring(workerOk))
             local updateOk, updateError = LrTasks.pcall(function()
               if not session.closing then
@@ -1589,8 +1663,6 @@ function FocusMask.showDialog(photo, markerInputs, viewerWidth, viewerHeight)
         if session.closing or properties.loading or resetting then return end
         local color = colorFromPreference(properties.color)
         if color then acceptAdjustment("color", color) end
-        -- All colored composites for this mask are already cached on disk.
-        -- Selecting another color only switches the displayed image path.
         if properties.compositePaths then
           properties.compositePath = properties.compositePaths[properties.color]
         end
@@ -1682,8 +1754,11 @@ function FocusMask.showDialog(photo, markerInputs, viewerWidth, viewerHeight)
           path, width, height = session.sourcePath, session.sourceWidth, session.sourceHeight
         end
         displayedWidth, displayedHeight = width, height
+        path = displayAsset(session, path, width, height)
+        if session.closing then return end
         properties.imagePath = path
-        properties.displayPath = path
+        display(path, true)
+        if session.closing then return end
         properties.dimensionsText = formatDimensions(width, height)
         properties.selectionInfoText = displayedMethod .. " | " .. properties.dimensionsText
 
@@ -1698,12 +1773,13 @@ function FocusMask.showDialog(photo, markerInputs, viewerWidth, viewerHeight)
           end)
         end
         local _, _, _, mask, composites = getQualityMask(session, displayedQuality,
-          displayedMethod, displayedSensitivity, displayedOpacity, stage)
+          displayedMethod, displayedSensitivity, displayedOpacity, properties.color, stage)
         if session.closing then return end
         properties.maskPath = mask
         properties.compositePaths = composites
         properties.compositePath = composites[properties.color]
-        properties.displayPath = properties.compositePath
+        display(properties.compositePath, true)
+        if session.closing then return end
         properties.statusText = session.markerStatusText
         if properties.showFocusPoints then
           preparePoints()

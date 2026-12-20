@@ -5,6 +5,7 @@ Operations:
   resize INPUT OUTPUT WIDTH HEIGHT
   analyze INPUT RESPONSE_NPY QUALITY METHOD LAP_WEIGHT TENENGRAD_WEIGHT
   render RESPONSE_NPY OVERLAY_PNG QUALITY METHOD SENSITIVITY OPACITY
+  composite IMAGE ALPHA QUALITY OPACITY COLOR OUTPUT
   composite IMAGE ALPHA_PNG QUALITY OPACITY GREEN_PNG RED_PNG YELLOW_PNG CYAN_PNG MAGENTA_PNG WHITE_PNG
   render-markers GEOMETRY_JSON
   test-markers [OUTPUT_DIRECTORY]
@@ -364,11 +365,12 @@ def render_mask(response_path, alpha_path, quality, method,
     })
 
 
-def composite_variants(image_path, alpha_path, quality, opacity, composite_paths):
+def composite_variants(image_path, alpha_path, quality, opacity, composite_paths,
+                       colors=OVERLAY_COLOR_ORDER):
     if opacity < 0 or opacity > 1:
         raise ValueError("Opacity must be between 0 and 1")
-    if len(composite_paths) != len(OVERLAY_COLOR_ORDER):
-        raise ValueError("Exactly six color composite paths are required")
+    if len(composite_paths) != len(colors):
+        raise ValueError("One output path per requested color is required")
 
     image_load_start = time.perf_counter()
     image = read_image(image_path)
@@ -389,7 +391,7 @@ def composite_variants(image_path, alpha_path, quality, opacity, composite_paths
     image_float = image.astype(np.float32)
     compositing_seconds = 0.0
     png_output_seconds = 0.0
-    for color_name, path in zip(OVERLAY_COLOR_ORDER, composite_paths):
+    for color_name, path in zip(colors, composite_paths):
         red, green, blue = OVERLAY_COLORS_RGB[color_name]
         color_bgr = np.array((blue, green, red), dtype=np.float32).reshape(1, 1, 3)
         # Match the existing composite blend, preserving source pixels where
@@ -407,7 +409,7 @@ def composite_variants(image_path, alpha_path, quality, opacity, composite_paths
         "quality": quality,
         "image_width": image.shape[1],
         "image_height": image.shape[0],
-        "composite_count": len(OVERLAY_COLOR_ORDER),
+        "composite_count": len(colors),
         "opacity": opacity,
         "image_load_seconds": image_load_seconds,
         "compositing_seconds": compositing_seconds,
@@ -881,6 +883,10 @@ def main(argv):
     elif operation == "render" and len(argv) == 8:
         render_mask(argv[2], argv[3], argv[4], argv[5],
                     int(argv[6]), float(argv[7]))
+    elif operation == "composite" and len(argv) == 8:
+        if argv[6] not in OVERLAY_COLOR_ORDER:
+            raise ValueError("Invalid overlay color")
+        composite_variants(argv[2], argv[3], argv[4], float(argv[5]), [argv[7]], (argv[6],))
     elif operation == "composite" and len(argv) == 12:
         composite_variants(argv[2], argv[3], argv[4], float(argv[5]), argv[6:12])
     else:
