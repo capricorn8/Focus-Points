@@ -142,6 +142,8 @@ def component_catalog():
         dirs = [name for name in required if name == "_internal" or name.endswith("ImageMagick-7")]
         spec = descriptor(family, platform, "actions", old["payload_format"],
                           [x for x in required if x not in dirs], dirs, {"original": ()})
+        if key == "macos-imagemagick":
+            spec["configurations"]["developer-id"] = ("select:developer-id-tar",)
         spec.update(old)
         catalog[key] = spec
     catalog["windows-imagemagick"] = descriptor(
@@ -2373,6 +2375,38 @@ def exiftool_payload(entry, key, record):
     return pin, inventory, data
 
 
+def signed_imagemagick(cache, original, requested):
+    """Select an admitted derivative only after authenticating the original Actions entry."""
+    digest = requested["distribution_sha256"]
+    _digest(digest)
+    entry = cache / "components/ImageMagick/macos-arm64-signed" / digest
+    if entry.resolve() != entry or not entry.is_dir():
+        fail("Missing or redirected signed ImageMagick entry")
+    filename = "ImageMagick-macos-arm64-signed.tar.gz"
+    if {i["path"] for i in windows_payload_inventory(entry)} != {
+            "manifest.json", "payload", "payload/" + filename}:
+        fail("Unexpected signed ImageMagick cache contents")
+    raw = (entry / "manifest.json").read_bytes()
+    if im_hash(raw) != "c8c1dcfc433360db36f1cfd4f0227f984349b93f74018f511fbdc0ad72410636":
+        fail("Signed ImageMagick admission receipt mismatch")
+    record = json.loads(raw, object_pairs_hook=_unique_json)
+    payload = record["payload"]
+    if (record["origin"] != original or payload["sha256"] != digest or payload["filename"] != filename
+            or record["origin_manifest_sha256"] != ADMISSION["macos-imagemagick"][1]):
+        fail("Signed ImageMagick origin or archive conflict")
+    archive = entry / "payload" / filename
+    check_digest(archive, digest)
+    items = inspect_macos_tar(archive, COMPONENTS["macos-imagemagick"])
+    compare_inventory(payload["inventory"], items, compare_modes=True)
+    prefix = original["platform"] + "/"
+    relative = [dict(i, path=i["path"].removeprefix(prefix)) for i in items
+                if i["path"] != original["platform"]]
+    pin = dict(original, distribution_sha256=digest, configuration="developer-id",
+               transformations=["select:developer-id-tar"])
+    return pin, relative, archive
+
+
+
 def locked_payload(cache, key, requested):
     """Authenticate one entry. Return independently verified pin, members and file bytes."""
     spec = CATALOG[key]
@@ -2461,6 +2495,8 @@ def locked_payload(cache, key, requested):
                      if i["path"] != spec["platform"]]
             data = entry / "payload" / payload["filename"]
         pin["distribution_sha256"] = payload["sha256"]
+        if key == "macos-imagemagick" and requested["configuration"] == "developer-id":
+            return signed_imagemagick(cache, pin, requested)
     return pin, items, data
 
 

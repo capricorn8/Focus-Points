@@ -54,8 +54,8 @@
         "focuspoints.lrplugin/build/imagemagick-macos-arm64/build.sh": "a6fd78ff3a647b2206881f9e5f8b7a4d43d1f01c"
       },
       "component_id": "imagemagick-macos-arm64",
-      "configuration": "original",
-      "distribution_sha256": "c42ea75c829ae911f1fe65d550176a0fdeb6ababc6741ba4a2957eeb78ca42c0",
+      "configuration": "developer-id",
+      "distribution_sha256": "503c9726d47f0183f2a039b8376d3c2498ab6cfe08e83ec957555a60e636ab2a",
       "family": "ImageMagick",
       "payload_sha256": "c42ea75c829ae911f1fe65d550176a0fdeb6ababc6741ba4a2957eeb78ca42c0",
       "platform": "macos-arm64",
@@ -69,7 +69,9 @@
         "variant": null
       },
       "source_kind": "actions",
-      "transformations": []
+      "transformations": [
+        "select:developer-id-tar"
+      ]
     },
     "windows-exiftool": {
       "compatibility": "13.66",
