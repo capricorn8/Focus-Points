@@ -6,6 +6,22 @@ The local focuspoints.lrplugin/bin/ directory is ignored. A fresh checkout conta
 
 For historical combined sources only, supply --windows-run-id, --macos-run-id and --imagemagick-run-id together with the historical revision. The obsolete layout 1 packaging workflow was removed. Use the local packager for layout 2. Historical reconstruction requires the original Git revision and matching cache entries.
 
+## M6.5a compatibility approval
+
+Build inputs must match their original Git blobs. The only approved change is
+`focuspoints.lrplugin/FocusMaskResize.py` from `ad2b707c492eae5b111abd11c15dde437fb48a88`
+to `d8ae67b84c4b044bc81e33968b65597f282b160f` for macOS ARM64 FocusMaskProcessor
+artifact 17024150755 (run 49842630103, attempt 2). Locked packaging requires the
+reviewed Developer ID distribution `e5efdd03552fab005b70be5751a958bab568e38f0c7cae5ef11e7474cadbfd95`.
+The original source commit, build inputs and signed receipt remain authoritative.
+
+M6.5a compared the M0.4 and M6 processor sources across five legacy commands
+and found ten byte-identical outputs. Only Windows sends the new single-color
+composite request. The offline compatibility listing reports the approved input
+difference for the original build. Locked packaging separately authenticates
+the signed distribution. Any further change requires a new review or build.
+The Windows M6.5c receipt applies only to run 50662076097.
+
 ## Descriptor contract
 
 CATALOG extends the three schema 2 COMPONENTS without adding import targets. Each descriptor identifies family, host, platform, component_id, source_kind, payload_format, destination, required files and directories relative to destination, integrity and compatibility policies and an exact configuration-to-transformations map. The registered policies are closed. Required paths are minimums, never filters for discarding other inventoried files.

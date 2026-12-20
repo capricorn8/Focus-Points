@@ -64,8 +64,8 @@ return {
       major      = 4,
       minor      = 0,
       revision   = 0,
-      build      = 8004,
-      display    = "4 PRE M0.4",
+      build      = 8005,
+      display    = "4 PRE M0.5",
       -- custom additions:
       channel    = "prerelease",
       branch     = "v4_mask",

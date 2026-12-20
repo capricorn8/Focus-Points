@@ -299,12 +299,29 @@ def read_lock(repo_root, revision):
         fail(f"Cannot read component lock: {exc}")
 
 
+def approved_m65a_input(key, component_id, artifact_id, path, original, current):
+    # M6.5a: only Windows sends the new single-color command. See Component-Infrastructure.md.
+    return (key == "macos-focusmask" and component_id == "focusmask-macos-arm64"
+            and artifact_id == 17024150755
+            and path == "focuspoints.lrplugin/FocusMaskResize.py"
+            and original == "ad2b707c492eae5b111abd11c15dde437fb48a88"
+            and current == "d8ae67b84c4b044bc81e33968b65597f282b160f")
+
+
 def check_lock_inputs(repo_root, commit, lock, platform):
     for key in target_keys(platform):
         pin = lock["components"][key]
         if pin["source_kind"] == "actions":
             for path, expected in pin["compatibility"].items():
-                if git_blob_at_revision(repo_root, commit, path) != expected:
+                current = git_blob_at_revision(repo_root, commit, path)
+                if current == expected:
+                    continue
+                if (pin["platform"] == "macos-arm64" and pin["configuration"] == "developer-id"
+                        and pin["distribution_sha256"] == "e5efdd03552fab005b70be5751a958bab568e38f0c7cae5ef11e7474cadbfd95"
+                        and approved_m65a_input(key, pin["component_id"], pin["source"]["artifact_id"],
+                                                path, expected, current)):
+                    print(f"M6.5a approved {key}: {path} {expected} -> {current}")
+                else:
                     fail(f"Incompatible lock input for {key}: {path}")
 
 
@@ -1564,12 +1581,18 @@ def resolve_git_commit(repo_root: Path, revision: str) -> str:
     return commit
 
 
-def component_compatibility_mismatches(repo_root: Path, revision: str, manifest: dict) -> list[str]:
+def component_compatibility_mismatches(repo_root: Path, revision: str, manifest: dict, *, approvals=None) -> list[str]:
     mismatches = []
     for item in manifest["build_inputs"]:
         current_blob = git_blob_at_revision(repo_root, revision, item["path"])
         if current_blob != item["git_blob_sha"].lower():
-            mismatches.append(item["path"])
+            # Offline inventory can report the reviewed source delta. Legacy packages stay strict.
+            if approvals is not None and approved_m65a_input(
+                    manifest.get("component_key"), manifest["component_id"], manifest.get("artifact_id"),
+                    item["path"], item["git_blob_sha"], current_blob):
+                approvals.append(item["path"])
+            else:
+                mismatches.append(item["path"])
     return mismatches
 
 
@@ -1582,13 +1605,17 @@ def command_compatibility(args, repo_root: Path, cache_root: Path) -> None:
     for path, component in entries:
         try:
             manifest = verify_entry(path, component)
-            mismatches = component_compatibility_mismatches(repo_root, local_commit, manifest)
+            approvals = []
+            mismatches = component_compatibility_mismatches(repo_root, local_commit, manifest, approvals=approvals)
             label = "{} run {} (built {})".format(
                 manifest["component_id"], manifest["workflow_run_id"], manifest["build_commit_sha"])
             if mismatches:
                 errors.append((path, "Changed build inputs: " + ", ".join(mismatches)))
                 print("INCOMPATIBLE {} with local HEAD {}: changed build inputs: {}".format(
                     label, local_commit, ", ".join(mismatches)))
+            elif approvals:
+                print(f"COMPATIBLE {label} with local HEAD {local_commit}; M6.5a approved: {', '.join(approvals)}")
+                succeeded += 1
             else:
                 print("COMPATIBLE {} with local HEAD {}; all {} build-input blobs match.".format(
                     label, local_commit, len(manifest["build_inputs"])))
@@ -2433,6 +2460,9 @@ def locked_payload(cache, key, requested):
     if entry.resolve() != entry or not entry.is_dir():
         fail(f"Missing or redirected component entry: {entry}")
     attempt, manifest_hash = ADMISSION[key]
+    # M6.5c admission receipt. Keep the previous receipt for historical locks.
+    if key == "windows-focusmask" and src["run_id"] == "50662076097":
+        attempt, manifest_hash = 1, "954feab8a93b84b66f67ca799652cfe1f99fb693826b62305899e19962ca7961"
     if spec["source_kind"] == "upstream":
         manifest_hash = src.get("manifest_sha256", manifest_hash)
     check_digest(entry / "manifest.json", manifest_hash)

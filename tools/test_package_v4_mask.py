@@ -652,6 +652,33 @@ class InfrastructureTests(unittest.TestCase):
         self.pins = self.lock["components"]
         self.im = self.pins["windows-imagemagick"]
 
+    def test_m65a_signed_processor_approval(self):
+        import json
+        lock = json.loads((pathlib.Path(__file__).parent / "v4-mask.lock.json").read_bytes())
+        pin = lock["components"]["macos-focusmask"]
+        path = "focuspoints.lrplugin/FocusMaskResize.py"
+        replacement = "d8ae67b84c4b044bc81e33968b65597f282b160f"
+        blobs = {k: v for p in lock["components"].values() if p["source_kind"] == "actions"
+                 for k, v in p["compatibility"].items()}
+        blobs[path] = replacement
+        with mock.patch.object(package, "git_blob_at_revision", side_effect=lambda r,c,p: blobs[p]):
+            package.check_lock_inputs(None, COMMIT, lock, "combined")
+            for field, value in (("configuration", "original"), ("distribution_sha256", "0"*64),
+                                 ("platform", "windows-x86_64")):
+                with self.subTest(field=field), mock.patch.dict(pin, {field: value}):
+                    with self.assertRaisesRegex(package.PackageError, "Incompatible lock input"):
+                        package.check_lock_inputs(None, COMMIT, lock, "macos")
+            for mapping, name in ((blobs, path), (pin["compatibility"], path),
+                                  (blobs, "focuspoints.lrplugin/build/macos-arm64/build.sh"),
+                                  (pin["source"], "artifact_id")):
+                with self.subTest(name=name), mock.patch.dict(mapping, {name: "0"*40}):
+                    with self.assertRaises(package.PackageError):
+                        package.check_lock_inputs(None, COMMIT, lock, "macos")
+            with mock.patch.dict(lock["components"]["windows-focusmask"]["compatibility"],
+                                 {path: pin["compatibility"][path]}):
+                with self.assertRaisesRegex(package.PackageError, "windows-focusmask"):
+                    package.check_lock_inputs(None, COMMIT, lock, "windows")
+
     def test_descriptors(self):
         import copy
         package.validate_descriptors(package.CATALOG)
@@ -922,6 +949,9 @@ class LockedPackageTests(unittest.TestCase):
         rel = pathlib.Path("components", pin["family"], pin["platform"], src["run_id"] + "-" + src["commit"])
         dest = self.root / rel
         shutil.copytree(cache / rel, dest)
+        if pin["configuration"] == "developer-id":
+            signed = rel.parents[1] / "macos-arm64-signed" / pin["distribution_sha256"]
+            shutil.copytree(cache / signed, self.root / signed)
         package.locked_payload(self.root, key, pin)
         for file in (dest / (src["artifact_name"] + ".zip"), next((dest / "payload").glob("*.tar.gz")),
                      dest / "manifest.json"):
