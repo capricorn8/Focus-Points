@@ -46,10 +46,9 @@ local PlatformUtils = require 'PlatformUtils'
 -- FocusMaskLab's sensitivity.py and mask.py reference behavior.
 local LAP_SENSITIVITY_MIN = 1
 local LAP_SENSITIVITY_MAX = 10
-local MASK_OPACITY_MIN_PERCENT = 10
-local MASK_OPACITY_MAX_PERCENT = 100
-local MASK_OPACITY_STEP_PERCENT = 5
-local MASK_OPACITY_DEFAULT_PERCENT = 40
+local MASK_OPACITY_MIN_PERCENT = FocusPointPrefs.focusMaskOpacityMin
+local MASK_OPACITY_MAX_PERCENT = FocusPointPrefs.focusMaskOpacityMax
+local MASK_OPACITY_STEP_PERCENT = FocusPointPrefs.focusMaskOpacityStep
 -- LrView sliders report value changes but expose no interaction-ended event.
 -- Coalesce drag updates until the value has been idle for this interval.
 local PROGRESS_DELAY = 0.30
@@ -109,7 +108,7 @@ local function configuredDialogDefaults(prefs)
     quality = qualityFromPreference(prefs.focusMaskQuality),
     sensitivity = prefs.focusMaskSensitivity,
     color = colorFromPreference(prefs.focusMaskColor) or "Green",
-    opacity = MASK_OPACITY_DEFAULT_PERCENT,
+    opacity = prefs.focusMaskOpacity,
   }
 end
 
@@ -119,7 +118,7 @@ local function initialDialogSettings(prefs, configuredDefaults)
     sensitivity = configuredDefaults.sensitivity,
     color = configuredDefaults.color,
     showFocusPoints = false,
-    opacity = MASK_OPACITY_DEFAULT_PERCENT,
+    opacity = configuredDefaults.opacity,
   }
 
   if prefs.focusMaskRetainDialogChanges then
@@ -140,13 +139,8 @@ local function initialDialogSettings(prefs, configuredDefaults)
     if type(prefs[RETAINED_SHOW_FOCUS_POINTS_PREF]) == "boolean" then
       settings.showFocusPoints = prefs[RETAINED_SHOW_FOCUS_POINTS_PREF]
     end
-    local retainedOpacity = tonumber(prefs[RETAINED_OPACITY_PREF])
-    if retainedOpacity and retainedOpacity >= MASK_OPACITY_MIN_PERCENT
-        and retainedOpacity <= MASK_OPACITY_MAX_PERCENT
-        and (retainedOpacity - MASK_OPACITY_MIN_PERCENT)
-          % MASK_OPACITY_STEP_PERCENT == 0 then
-      settings.opacity = retainedOpacity
-    end
+    settings.opacity = FocusPointPrefs.validFocusMaskOpacity(prefs[RETAINED_OPACITY_PREF])
+      or configuredDefaults.opacity
   end
 
   return settings
@@ -979,10 +973,9 @@ local function generateMask(session, quality, method, responsePath,
   return maskPath
 end
 
--- Windows uses the marker projection bounds for both inputs. Processing
+-- Use the marker projection bounds for both display inputs. Processing
 -- images and alpha maps remain immutable and keep their original cache keys.
 local function displayAsset(session, path, width, height)
-  if not WIN_ENV then return path end
   local clock = import("LrDate").currentTime
   local start = clock()
   local w, h = session.displayWidth, session.displayHeight
@@ -1030,8 +1023,8 @@ local function generateComposite(session, quality, method, imagePath, alphaPath,
   alphaPath = displayAsset(session, alphaPath, width, height)
   if session.closing then return end
   local arguments = { "composite", imagePath, alphaPath, quality, opacityPercent / 100 }
+  width, height = session.displayWidth, session.displayHeight
   if WIN_ENV then
-    width, height = session.displayWidth, session.displayHeight
     arguments[#arguments + 1] = color
   end
   local outputPaths = {}
@@ -1397,8 +1390,7 @@ function FocusMask.showDialog(photo, markerInputs, viewerWidth, viewerHeight)
         local job = continuation or {}
         session.markerJobs[baseImagePath] = job
         markerJob = job
-        local jobWidth, jobHeight = displayedWidth, displayedHeight
-        if WIN_ENV then jobWidth, jobHeight = session.displayWidth, session.displayHeight end
+        local jobWidth, jobHeight = session.displayWidth, session.displayHeight
         runWorker(session, function()
           if not initializeMarkers and not session.closing then
             beginStage(job, PROCESS_CAPTION["render-markers"])
@@ -1685,8 +1677,7 @@ function FocusMask.showDialog(photo, markerInputs, viewerWidth, viewerHeight)
         resetting = true
         properties.quality = configuredDefaults.quality
         properties.sensitivity = configuredDefaults.sensitivity
-        properties.opacityStep = opacityStepFromPercent(
-          MASK_OPACITY_DEFAULT_PERCENT)
+        properties.opacityStep = opacityStepFromPercent(configuredDefaults.opacity)
         properties.color = configuredDefaults.color
         properties.showMask = true
         properties.showFocusPoints = false

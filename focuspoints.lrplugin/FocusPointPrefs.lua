@@ -97,6 +97,20 @@ FocusPointPrefs.secondScreenBehaviorInteractive = "Interactive"
 FocusPointPrefs.focusMaskQualityStandard = 0
 FocusPointPrefs.focusMaskQualityHigh     = 1
 FocusPointPrefs.focusMaskQualityMax      = 2
+FocusPointPrefs.focusMaskOpacityMin     = 10
+FocusPointPrefs.focusMaskOpacityMax     = 100
+FocusPointPrefs.focusMaskOpacityStep    = 5
+
+function FocusPointPrefs.validFocusMaskOpacity(value)
+  local percent = tonumber(value)
+  if percent and percent >= FocusPointPrefs.focusMaskOpacityMin
+      and percent <= FocusPointPrefs.focusMaskOpacityMax
+      and (percent - FocusPointPrefs.focusMaskOpacityMin)
+        % FocusPointPrefs.focusMaskOpacityStep == 0 then
+    return percent
+  end
+end
+
 
 -- Definitions to handle Update mechanism
 local previewBuildNumbers         = 8000 -- .. 8999 reserved range for preview build numbers
@@ -245,6 +259,8 @@ function FocusPointPrefs.InitializePrefs(prefs)
   if not prefs.focusMaskQuality                 then prefs.focusMaskQuality             = FocusPointPrefs.focusMaskQualityStandard end
   if not prefs.focusMaskSensitivity             then prefs.focusMaskSensitivity         = 5         end
   if not prefs.focusMaskColor                   then prefs.focusMaskColor               = "green"   end
+  local opacity = FocusPointPrefs.validFocusMaskOpacity(prefs.focusMaskOpacity) or 40
+  if prefs.focusMaskOpacity ~= opacity then prefs.focusMaskOpacity = opacity end
   if prefs.focusMaskColor == "blue" then prefs.focusMaskColor = "green" end
   if prefs.focusMaskRetainDialogChanges == nil then prefs.focusMaskRetainDialogChanges = false end
   if not prefs.focusMaskRetainDialogChanges then clearRetainedFocusMaskSettings(prefs) end
@@ -1429,6 +1445,12 @@ function FocusPointPrefs.genSectionsForBottomOfDialog( f, propertyTable )
     }
   end
   local function sectionFocusMask()
+    local opacityItems = {}
+    for percent = FocusPointPrefs.focusMaskOpacityMin, FocusPointPrefs.focusMaskOpacityMax,
+        FocusPointPrefs.focusMaskOpacityStep do
+      opacityItems[#opacityItems + 1] = { title = tostring(percent) .. "%", value = percent }
+    end
+
     local focusMaskAvailable, focusMaskUnavailableReason =
       PlatformUtils.getFocusMaskAvailability()
     if focusMaskAvailable == nil then
@@ -1544,6 +1566,21 @@ function FocusPointPrefs.genSectionsForBottomOfDialog( f, propertyTable )
           f:static_text {
             title = "Default Color. Select the color used for the Focus Mask overlay."
           },
+        },
+      },
+      f:row {
+        bind_to_object = prefs,
+        spacing = f:control_spacing(),
+        f:popup_menu {
+          title = "focusMaskOpacity",
+          value = bind("focusMaskOpacity"),
+          enabled = focusMaskAvailabilityBinding(),
+          tooltip = focusMaskTooltipBinding(),
+          width_in_chars = dropDownWidth,
+          items = opacityItems,
+        },
+        f:static_text {
+          title = "Default Opacity. Adjust the transparency of the Focus Mask overlay.",
         },
       },
       f:row {
