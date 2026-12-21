@@ -87,6 +87,8 @@ python -B tools\package_v4_mask.py package --locked --source-revision HEAD --pla
 
 ## 5. Validate the release package
 
+Extract the entire ZIP into a short path. Windows, macOS and combined packages each contain one folder named after the ZIP without its extension. In Lightroom Plug-in Manager, select the `focuspoints.lrplugin` folder inside it. Keep the parent folder to store different versions side by side.
+
 Check the manifest source_commit_sha against git rev-parse HEAD, target, ZIP hash and plugin version. Test the original package in Lightroom Classic on the intended platform. Windows packaging cannot confirm native Mac execution or Gatekeeper acceptance. Never extract and repackage a Mac ZIP on Windows.
 
 ## 6. Publish the release

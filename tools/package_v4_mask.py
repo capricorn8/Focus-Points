@@ -1940,8 +1940,10 @@ def zip_timestamp_from_local(package_time: dt.datetime) -> tuple[int, int, int, 
             package_time.minute, package_time.second // 2 * 2)
 
 
-def package_zip_info(path: str, kind: str, mode: int, zip_timestamp: tuple) -> zipfile.ZipInfo:
-    name = path + "/" if kind == "directory" else path
+def package_zip_info(archive: zipfile.ZipFile, path: str, kind: str, mode: int, zip_timestamp: tuple) -> zipfile.ZipInfo:
+    # Keep component inventories and link resolution relative to the plugin.
+    root = Path(archive.filename).stem
+    name = root + ("/" + path if path else "") + ("/" if kind == "directory" else "")
     info = zipfile.ZipInfo(name, date_time=zip_timestamp)
     info.create_system = 3
     info.compress_type = zipfile.ZIP_STORED if kind == "directory" else zipfile.ZIP_DEFLATED
@@ -1956,7 +1958,7 @@ def zip_write_symlink(archive: zipfile.ZipFile, entry: dict, target_bytes: bytes
     expected = entry["target"].encode("utf-8", "surrogateescape")
     if target_bytes != expected:
         fail("Symbolic link target changed while packaging {}.".format(entry["path"]))
-    archive.writestr(package_zip_info(entry["path"], "symlink", entry["mode"], zip_timestamp), target_bytes)
+    archive.writestr(package_zip_info(archive, entry["path"], "symlink", entry["mode"], zip_timestamp), target_bytes)
     entry["zip_size"] = len(target_bytes)
 
 
@@ -1964,7 +1966,7 @@ def zip_write_stream(archive: zipfile.ZipFile, entry: dict, source, zip_timestam
                      expected_size: int | None = None) -> tuple[str, int]:
     digest = hashlib.sha256()
     size = 0
-    info = package_zip_info(entry["path"], "file", entry["mode"], zip_timestamp)
+    info = package_zip_info(archive, entry["path"], "file", entry["mode"], zip_timestamp)
     with archive.open(info, "w", force_zip64=True) as destination:
         while True:
             block = source.read(1024 * 1024)
@@ -2011,9 +2013,10 @@ def zip_write_git_blob(archive: zipfile.ZipFile, entry: dict, zip_timestamp: tup
 def create_package_zip(zip_path: Path, plan: PackagePlan, components: dict[str, tuple[Path, dict]],
                        zip_timestamp: tuple) -> None:
     with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, allowZip64=True) as archive:
+        archive.writestr(package_zip_info(archive, "", "directory", 0o755, zip_timestamp), b"")
         for entry in sorted((item for item in plan.entries.values() if item["type"] == "directory"),
                             key=lambda item: item["path"]):
-            archive.writestr(package_zip_info(entry["path"], "directory", entry["mode"], zip_timestamp), b"")
+            archive.writestr(package_zip_info(archive, entry["path"], "directory", entry["mode"], zip_timestamp), b"")
 
         for entry in sorted((item for item in plan.entries.values()
                              if item["type"] != "directory" and item["source"]["kind"] != "tar"),
@@ -2138,6 +2141,7 @@ def validate_release_zip(zip_path: Path, plan: PackagePlan,
         bad_member = archive.testzip()
         if bad_member is not None:
             fail("Release ZIP CRC validation failed at {}.".format(bad_member))
+        root = zip_path.stem
         names = set()
         case_keys = set()
         for info in archive.infolist():
@@ -2178,6 +2182,13 @@ def validate_release_zip(zip_path: Path, plan: PackagePlan,
                 sha = digest.hexdigest()
             else:
                 fail("Unsupported Unix entry type in release ZIP: {}.".format(name))
+            if name == root:
+                if not info.is_dir() or raw_mode != (stat.S_IFDIR | 0o755) or info.file_size:
+                    fail("Invalid release ZIP parent directory.")
+                continue
+            if not name.startswith(root + "/"):
+                fail("Unexpected release ZIP root: {}.".format(name))
+            name = name[len(root) + 1:]
             expected = plan.entries.get(name)
             if expected is None:
                 fail("Unexpected release ZIP entry: {}.".format(name))
@@ -2192,8 +2203,9 @@ def validate_release_zip(zip_path: Path, plan: PackagePlan,
         if actual.keys() != plan.entries.keys():
             missing = sorted(plan.entries.keys() - actual.keys())
             fail("Release ZIP is missing planned entries: {}.".format(missing[:12]))
-        if not names or any(not name.startswith("focuspoints.lrplugin") for name in names):
-            fail("Release ZIP must contain only the focuspoints.lrplugin/ root.")
+        if root not in names or actual.get("focuspoints.lrplugin", {}).get("type") != "directory" or any(
+                n != "focuspoints.lrplugin" and not n.startswith("focuspoints.lrplugin/") for n in actual):
+            fail("Release ZIP must contain the ZIP stem directory with only focuspoints.lrplugin/ inside.")
 
     symlink_count = 0
     for name, item in actual.items():
@@ -2226,9 +2238,9 @@ def validate_release_zip(zip_path: Path, plan: PackagePlan,
     return {"zip_crc": "passed", "inventory_and_hashes": "passed",
             "required_resources": "passed", "macos_permissions_and_links": "passed",
             "macos_tar_members_compared": mac_tar_comparisons,
-            "entry_count": len(actual),
+            "entry_count": len(names),
             "file_count": sum(item["type"] == "file" for item in actual.values()),
-            "directory_count": sum(item["type"] == "directory" for item in actual.values()),
+            "directory_count": 1 + sum(item["type"] == "directory" for item in actual.values()),
             "symlink_count": symlink_count,
             "native_macos_runtime_validation": "not performed"}
 

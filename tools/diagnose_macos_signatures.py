@@ -201,7 +201,7 @@ def extract(stage, folder, components):
     dest = folder / "native extraction"
     if not probe(stage, "ditto", "/usr/bin/ditto", "-x", "-k", archive, dest, timeout=300):
         raise RuntimeError("ditto extraction failed")
-    bins = dest / "focuspoints.lrplugin/bin"
+    bins = dest / archive.stem / "focuspoints.lrplugin/bin"
     root = bins / "FocusMaskProcessor/macos-arm64"
     inspect(stage, root)
     magick = bins / "ImageMagick/macos-arm64/bin/magick"

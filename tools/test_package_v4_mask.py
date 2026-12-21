@@ -542,13 +542,18 @@ class OfflineReleasePackageTests(unittest.TestCase):
             self.assertIsNone(archive.testzip())
             self.assertEqual({info.date_time for info in archive.infolist()}, {(2026, 4, 5, 13, 47, 38)})
             self.assertTrue(any(info.is_dir() for info in archive.infolist()))
-            self.assertIn("focuspoints.lrplugin/FocusPoint.lua", archive.namelist())
-            self.assertNotIn("focuspoints.lrplugin/UNTRACKED.lua", archive.namelist())
-            self.assertNotIn("focuspoints.lrplugin/docs/guide.md", archive.namelist())
-            self.assertNotIn("focuspoints.lrplugin/build/dev.py", archive.namelist())
-            self.assertEqual(archive.read("focuspoints.lrplugin/FocusPoint.lua"), b"-- committed viewer\n")
-            python_link = "focuspoints.lrplugin/bin/FocusMaskProcessor/macos-arm64/_internal/Python.framework/Python"
-            current_link = "focuspoints.lrplugin/bin/FocusMaskProcessor/macos-arm64/_internal/Python.framework/Versions/Current"
+            parent = output.stem + "/"
+            self.assertEqual(archive.namelist().count(parent), 1)
+            self.assertTrue(all(n == parent or n.startswith(parent + "focuspoints.lrplugin/")
+                                for n in archive.namelist()))
+            self.assertEqual(len(archive.infolist()), release_manifest["validation"]["entry_count"])
+            self.assertIn(parent + "focuspoints.lrplugin/FocusPoint.lua", archive.namelist())
+            self.assertNotIn(parent + "focuspoints.lrplugin/UNTRACKED.lua", archive.namelist())
+            self.assertNotIn(parent + "focuspoints.lrplugin/docs/guide.md", archive.namelist())
+            self.assertNotIn(parent + "focuspoints.lrplugin/build/dev.py", archive.namelist())
+            self.assertEqual(archive.read(parent + "focuspoints.lrplugin/FocusPoint.lua"), b"-- committed viewer\n")
+            python_link = parent + "focuspoints.lrplugin/bin/FocusMaskProcessor/macos-arm64/_internal/Python.framework/Python"
+            current_link = parent + "focuspoints.lrplugin/bin/FocusMaskProcessor/macos-arm64/_internal/Python.framework/Versions/Current"
             self.assertEqual(archive.read(python_link), b"Versions/Current/Python")
             self.assertEqual(archive.read(current_link), b"3.12")
             for name in (python_link, current_link):
@@ -556,9 +561,14 @@ class OfflineReleasePackageTests(unittest.TestCase):
                 self.assertEqual(info.create_system, 3)
                 mode = (info.external_attr >> 16) & 0xFFFF
                 self.assertEqual(package.stat.S_IFMT(mode), package.stat.S_IFLNK)
-            magick = archive.getinfo("focuspoints.lrplugin/bin/ImageMagick/macos-arm64/bin/magick")
+            magick = archive.getinfo(parent + "focuspoints.lrplugin/bin/ImageMagick/macos-arm64/bin/magick")
             self.assertTrue(((magick.external_attr >> 16) & 0o111) != 0)
-            self.assertFalse(any(name.startswith("focuspoints.lrplugin/docs/") for name in archive.namelist()))
+            self.assertFalse(any(name.startswith(parent + "focuspoints.lrplugin/docs/") for name in archive.namelist()))
+
+        renamed = output.with_name("wrong-parent.zip")
+        renamed.write_bytes(output.read_bytes())
+        with self.assertRaisesRegex(package.PackageError, "Unexpected release ZIP root"):
+            package.validate_release_zip(renamed, package.PackagePlan(), {})
 
         previous_hash = package.sha256_file(output)
         with self.assertRaisesRegex(package.PackageError, "already exists"):
