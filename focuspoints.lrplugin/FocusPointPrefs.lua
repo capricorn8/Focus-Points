@@ -68,6 +68,11 @@ local WINDOW_SIZES = {
 FocusPointPrefs.pluginWindowSizeMin = 1
 FocusPointPrefs.pluginWindowSizeMax = #WINDOW_SIZES
 
+FocusPointPrefs.focusMaskSizeMax = #WINDOW_SIZES
+function FocusPointPrefs.focusMaskSize(index)
+  return WINDOW_SIZES[index]
+end
+
 -- Scaling values for size of 'pixel focus' box, relative to focus point window size
 FocusPointPrefs.focusBoxSize = { 0, 0.04, 0.1 }
 
@@ -233,7 +238,7 @@ function FocusPointPrefs.InitializePrefs(prefs)
   if not prefs.pluginWindowDisplay              then prefs.pluginWindowDisplay          = PLUGIN_WINDOW_DISPLAY_AUTO end
   if     prefs.secondScreenMode          == nil then prefs.secondScreenMode             = true      end
   if not prefs.secondScreenBehavior             then prefs.secondScreenBehavior         = FocusPointPrefs.secondScreenBehaviorInteractive end
-  if not prefs.photoViewAspectRatio             then prefs.photoViewAspectRatio         = 3/2       end
+  if not prefs.photoViewAspectRatio             then prefs.photoViewAspectRatio         = 0         end
   if     prefs.truncateLongText          == nil then prefs.truncateLongText             = true      end
   if not prefs.truncateLimit                    then prefs.truncateLimit                = 32        end
   if     prefs.hideKofiControl           == nil then prefs.hideKofiControl              = false     end
@@ -274,6 +279,12 @@ function FocusPointPrefs.InitializePrefs(prefs)
   -- Check if the most recently used display for the plugin is still valid
   -- E.g. if a secondary display has been removed from the setup
   local displays = LrSystemInfo.displayInfo()
+  if not displays[prefs.focusMaskDisplay] then
+    prefs.focusMaskDisplay = PLUGIN_WINDOW_DISPLAY_AUTO
+  end
+  if not WINDOW_SIZES[prefs.focusMaskWindowSize] then
+    prefs.focusMaskWindowSize = FocusPointPrefs.focusMaskSizeMax
+  end
   if prefs.pluginWindowDisplay > #displays then
     -- fall back to the default display
     prefs.pluginWindowDisplay = PLUGIN_WINDOW_DISPLAY_AUTO
@@ -407,9 +418,9 @@ end
 
   Returns the sizing factor for supported plugin window sizes XS..4XL
 ------------------------------------------------------------------------------]]
-function FocusPointPrefs.getPluginWindowSize()
+function FocusPointPrefs.getPluginWindowSize(index)
   local prefs = LrPrefs.prefsForPlugin( nil )
-  return WINDOW_SIZES[prefs.pluginWindowSize].name
+  return WINDOW_SIZES[index or prefs.pluginWindowSize].name
 end
 
 function FocusPointPrefs.getPluginWindowScale()
@@ -433,7 +444,7 @@ function FocusPointPrefs.downsizePluginWindow()
   )
 end
 
-function FocusPointPrefs.getPluginWindowDisplay(displayIndex)
+function FocusPointPrefs.getPluginWindowDisplay(displayIndex, forFocusMask)
   local prefs = LrPrefs.prefsForPlugin( nil )
   local displays = LrSystemInfo.displayInfo()
 
@@ -441,7 +452,8 @@ function FocusPointPrefs.getPluginWindowDisplay(displayIndex)
     return displays[1]
   end
 
-  if prefs.secondScreenMode and displayIndex ~= PLUGIN_WINDOW_DISPLAY_AUTO then
+  if forFocusMask and displays[displayIndex] then return displays[displayIndex] end
+  if not forFocusMask and prefs.secondScreenMode and displayIndex ~= PLUGIN_WINDOW_DISPLAY_AUTO then
     return displays[displayIndex] or displays[1]
   end
 
@@ -827,6 +839,51 @@ function FocusPointPrefs.genSectionsForBottomOfDialog( f, propertyTable )
   -- Width of the drop-down lists in px, to make the naming aligned across rows
   local dropDownWidth = 6
 
+  local function windowSizeReference(forMask, availability)
+    local displayKey = forMask and "focusMaskDisplay" or "pluginWindowDisplay"
+    local sizeKey = forMask and "focusMaskWindowSize" or "pluginWindowSize"
+    return f:row {
+      bind_to_object = prefs,
+      spacing = f:control_spacing(),
+      f:popup_menu {
+        title = displayKey,
+        value = bind(displayKey),
+        enabled = availability and availability(),
+        width_in_chars = dropDownWidth,
+        items = getPluginWindowDisplayItems(),
+      },
+      f:static_text {
+        title = "Window size reference"
+      },
+      clickForHelp(urlHelpOnWindowSizeReference),
+      f:spacer { width = 8 },
+      f:row {
+        spacing = 0,
+        f:static_text {
+          title = "Plugin window size:"
+        },
+        f:slider {
+          value = bind(sizeKey),
+          enabled = availability and availability(),
+          min = 1,
+          max = forMask and FocusPointPrefs.focusMaskSizeMax or #WINDOW_SIZES,
+          integral = true,
+        },
+        f:static_text {
+          width_in_chars = 6,
+          title = bind {
+            key = sizeKey,
+            transform = function(value, fromTable)
+              local size = forMask and FocusPointPrefs.focusMaskSize(value) or WINDOW_SIZES[value]
+              return size and size.name or "?"
+            end,
+          },
+        },
+        clickForHelp(urlHelpOnPluginWindowSize),
+      },
+    }
+  end
+
   local function sectionDisplay()
     local function displayScaleFactor()
       if not WIN_ENV then return LrView.kIgnoredView end
@@ -876,46 +933,6 @@ function FocusPointPrefs.genSectionsForBottomOfDialog( f, propertyTable )
             title = "Plugin window size"
         },
         clickForHelp( urlHelpOnPluginWindowSize ),
-      }
-    end
-    local function windowSizeReference()
-      return f:row {
-        bind_to_object = prefs,
-        spacing = f:control_spacing(),
-        f:popup_menu {
-          title = "pluginWindowDisplay",
-          value = bind("pluginWindowDisplay"),
-          width_in_chars = dropDownWidth,
-          items = getPluginWindowDisplayItems(),
-        },
-        f:static_text {
-          title = "Window size reference"
-        },
-        clickForHelp(urlHelpOnWindowSizeReference),
-        f:spacer { width = 8 },
-        f:row {
-          spacing = 0,
-          f:static_text {
-            title = "Plugin window size:"
-          },
-          f:slider {
-            value = bind("pluginWindowSize"),
-            min = 1,
-            max = #WINDOW_SIZES,
-            integral = true,
-          },
-          f:static_text {
-            width_in_chars = 6,
-            title = bind {
-              key = "pluginWindowSize",
-              transform = function(value, fromTable)
-                local size = WINDOW_SIZES[value]
-                return size and size.name or "?"
-              end,
-            },
-          },
-          clickForHelp(urlHelpOnPluginWindowSize),
-        },
       }
     end
     local function displayModeSetting()
@@ -1496,6 +1513,7 @@ function FocusPointPrefs.genSectionsForBottomOfDialog( f, propertyTable )
       title = "Focus Mask",
       bind_to_object = prefs,
       spacing = f:control_spacing(),
+      windowSizeReference(true, focusMaskAvailabilityBinding),
       f:row {
         bind_to_object = prefs,
         spacing = f:control_spacing(),

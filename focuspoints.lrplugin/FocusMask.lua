@@ -40,6 +40,8 @@ local LrPrefs         = import 'LrPrefs'
 local Log = require 'Log'
 local DefaultPointRenderer = require 'DefaultPointRenderer'
 local FocusPointPrefs = require 'FocusPointPrefs'
+local FocusPointDialog = require 'FocusPointDialog'
+local WindowSizeControl = require 'WindowSizeControl'
 local PlatformUtils = require 'PlatformUtils'
 
 -- Keep the manual sensitivity range and overlay opacity in sync with
@@ -60,6 +62,7 @@ local PROCESS_CAPTION = {
   composite = "Applying focus mask…",
   ["render-markers"] = "Drawing focus points…",
 }
+local SIZE_IDLE_DELAY = 0.75
 local SENSITIVITY_IDLE_DELAY = 0.45
 local OPACITY_IDLE_DELAY = 0.9
 -- FocusMaskLab's default Combined weights. These are internal settings and
@@ -460,25 +463,13 @@ end
 
 local CONTROL_BAR_PADDING_Y = 12
 
-local function calculateImageArea(sourceWidth, sourceHeight)
-  -- Use the display hosting Lightroom, not the physical primary display by
-  -- assumption. SDK 5 has no maximize or client-area query, so reserve
-  -- the native frame/title and compact footer when sizing the image view.
-  local displays = LrSystemInfo.displayInfo()
-  local display
-  if type(displays) == "table" then
-    for _, candidate in ipairs(displays) do
-      if candidate.hasAppMain then
-        display = candidate
-        break
-      end
-    end
-    display = display or displays[1]
-  end
+local clock = import("LrDate").currentTime
+local maxSize = FocusPointPrefs.focusMaskSizeMax
 
+local function resolveDisplay(session, index, aspect)
+  local display = FocusPointPrefs.getPluginWindowDisplay(index or 0, true)
   local scale = 1
   if WIN_ENV then
-    local FocusPointPrefs = require 'FocusPointPrefs'
     scale = FocusPointPrefs.getDisplayScaleFactor() or 1
   end
 
@@ -497,56 +488,51 @@ local function calculateImageArea(sourceWidth, sourceHeight)
     error("Lightroom could not report usable display dimensions")
   end
 
-  local maxDialogWidth = math.floor(screenWidth * 0.95)
-  local maxDialogHeight = math.floor(screenHeight * 0.95)
-  -- The padded row replaces the previous 6 px image-to-footer gap. Use
-  -- the existing display headroom first so normal image sizes stay intact.
-  local extraFooterHeight = 2 * CONTROL_BAR_PADDING_Y - 6
-  local heightBudget = math.min(maxDialogHeight, math.floor(screenHeight) - extraFooterHeight)
-  -- The viewport fills the window after native framing and its footer.
-  local horizontalChrome = 32
-  local verticalChrome = 88
-  local maxImageWidth = maxDialogWidth - horizontalChrome
-  if maxImageWidth < 1 or heightBudget - verticalChrome < 1 then
-    error("The available display is too small for the Focus Mask dialog")
-  end
+  session.referenceWidth = display and display.width or screenWidth / scale
+  session.referenceHeight = display and display.height or screenHeight / scale
+  session.referenceScale, session.panelAspect = scale, aspect
+  Log.logDebug("FocusMask", string.format("%s reference=%d display=%dx%d",
+    session.id, index or 0, screenWidth, screenHeight))
+end
 
-  local function fitImage(chromeHeight)
-    local maxImageHeight = heightBudget - chromeHeight
-    local imageScale = math.min(
-      maxImageWidth / sourceWidth,
-      maxImageHeight / sourceHeight,
-      1)
-    return math.max(1, math.floor(sourceWidth * imageScale)),
-           math.max(1, math.floor(sourceHeight * imageScale))
-  end
-
-  local imageWidth, imageHeight = fitImage(verticalChrome)
-  if imageWidth < 1000 then
-    -- Preserve the accepted narrow-image height and processing resolutions.
-    verticalChrome = 120
-    imageWidth, imageHeight = fitImage(verticalChrome)
-  end
-  -- Keep the existing viewport floor for image fitting and overlays. The SDK
-  -- sizes the window independently to fit the native control bar below it.
-  local minimumViewportWithFrame = 620
-  local dialogTargetWidth = math.min(maxDialogWidth,
-    math.max(imageWidth + horizontalChrome, minimumViewportWithFrame))
-  local dialogTargetHeight = imageHeight + verticalChrome + extraFooterHeight
-  local viewportWidth = dialogTargetWidth - horizontalChrome
-  Log.logInfo("FocusMask", string.format(
-    "Dialog sizing display=%dx%d limit95=%dx%d target=%dx%d viewport=%dx%d source=%dx%d source_aspect=%.4f target_aspect=%.4f",
-    screenWidth, screenHeight, maxDialogWidth, maxDialogHeight,
-    dialogTargetWidth, dialogTargetHeight, viewportWidth, imageHeight,
-    sourceWidth, sourceHeight, sourceWidth / sourceHeight,
-    dialogTargetWidth / dialogTargetHeight))
-  return viewportWidth, imageHeight
+-- Fixed 4XL reference, independent of the selected window and its controls.
+local function setAnalysisSize(session)
+  local fraction = FocusPointPrefs.focusMaskSize(maxSize).scale
+  local w, h = FocusPointDialog.fitPhoto(session.sourceWidth, session.sourceHeight,
+    session.referenceWidth, session.referenceHeight, fraction, session.referenceScale, session.panelAspect)
+  session.normalWidth = math.max(1, math.min(w, session.sourceWidth))
+  session.normalHeight = math.max(1, math.min(h, session.sourceHeight))
 end
 
 local function fitWithin(imageWidth, imageHeight, maxWidth, maxHeight)
   local scale = math.min(maxWidth / imageWidth, maxHeight / imageHeight, 1)
   return math.max(1, math.floor(imageWidth * scale)),
          math.max(1, math.floor(imageHeight * scale))
+end
+
+local function setPictureSize(target, index)
+  local w, h = target.predictedWidth, target.predictedHeight
+  local pw, ph = FocusPointDialog.fitPhoto(w, h, target.referenceWidth, target.referenceHeight,
+    FocusPointPrefs.focusMaskSize(index).scale, target.referenceScale, target.panelAspect)
+  target.pictureWidth, target.pictureHeight = math.max(1, pw), math.max(1, ph)
+  target.imageAreaWidth = math.max(588, target.pictureWidth)
+  target.imageAreaHeight = target.pictureHeight
+end
+
+local function setDisplaySize(target)
+  -- Avoid fitting the already rounded Viewer dimensions a second time.
+  local w, h = target.sourceWidth, target.sourceHeight
+  local pw, ph = target.pictureWidth, target.pictureHeight
+  -- An exported crop can differ from the predicted aspect. Bound both axes
+  -- by Standard, the smallest analysis available throughout the session.
+  if pw > target.normalWidth or ph > target.normalHeight then
+    target.displayWidth, target.displayHeight = fitWithin(w, h,
+      math.min(pw, target.normalWidth), math.min(ph, target.normalHeight))
+  elseif math.abs(w / h / target.predictedAspect - 1) < 1e-9 then
+    target.displayWidth, target.displayHeight = pw, ph
+  else
+    target.displayWidth, target.displayHeight = fitWithin(w, h, pw, ph)
+  end
 end
 
 local function qualityDimensions(session, quality)
@@ -559,12 +545,7 @@ local function qualityDimensions(session, quality)
            math.min(session.normalHeight * 2, session.sourceHeight)
   end
 
-  local normalScale = math.min(
-    session.imageAreaWidth / session.sourceWidth,
-    session.imageAreaHeight / session.sourceHeight,
-    1)
-  return math.max(1, math.floor(session.sourceWidth * normalScale)),
-         math.max(1, math.floor(session.sourceHeight * normalScale))
+  return session.normalWidth, session.normalHeight
 end
 
 -- Only the owner drains workers. A worker can request closure but never waits
@@ -588,6 +569,8 @@ local function cleanupSession(session)
     end
   end
   session.cleaning = false
+  Log.logDebug("FocusMask", string.format("%s cleanup remaining=%d processorCalls=%d",
+    session.id, #session.resources, session.calls or 0))
   return #errors == 0, table.concat(errors, "\n")
 end
 
@@ -645,6 +628,8 @@ local function runOpenCvProcessor(session, arguments, expectedOutput, operation)
   if session.onProcess and arguments[1] ~= "render-markers" and operation ~= "display" then
     session.onProcess(PROCESS_CAPTION[arguments[1]])
   end
+  local owner = session.owner or session
+  owner.calls = (owner.calls or 0) + 1
   traceUpdate(session, "execute begin " .. arguments[1])
   local executeOk, resultCode = LrTasks.pcall(LrTasks.execute, command)
   traceUpdate(session, "execute returned " .. arguments[1] .. " result=" .. tostring(resultCode))
@@ -882,6 +867,10 @@ local function processorMetrics(output)
   return metrics
 end
 
+local function processorDuration(value)
+  return value and (value .. "s") or "n/a"
+end
+
 local function qualityKey(width, height)
   return tostring(width) .. "x" .. tostring(height)
 end
@@ -917,16 +906,16 @@ local function analyzeQuality(session, quality, method, imagePath, width, height
   end
   session.analysisMaps[key] = responsePath
   local metrics = processorMetrics(output)
-  Log.logInfo("FocusMask", string.format(
-    "Analysis method=%s quality=%s dimensions=%dx%d image_load=%ss preprocessing=%ss laplacian=%ss tenengrad=%ss combined=%ss multi_fine=%ss multi_coarse=%ss multi_normalization=%ss multi_response=%ss fine_p995=%s fine_mean=%s fine_max=%s coarse_p995=%s coarse_mean=%s coarse_max=%s subtraction_coefficient=%s final_mean=%s final_max=%s final_p995=%s response_save=%ss analysis_total=%ss",
-    method, quality, width, height, metrics.image_load_seconds or "n/a",
-    metrics.preprocessing_seconds or "n/a", metrics.laplacian_seconds or "n/a",
-    metrics.tenengrad_seconds or "n/a",
-    metrics.combined_response_seconds or "n/a",
-    metrics.multiscale_fine_seconds or "n/a",
-    metrics.multiscale_coarse_seconds or "n/a",
-    metrics.multiscale_normalization_seconds or "n/a",
-    metrics.multiscale_response_seconds or "n/a",
+  Log.logDebug("FocusMask", string.format(
+    "Analysis method=%s quality=%s dimensions=%dx%d image_load=%s preprocessing=%s laplacian=%s tenengrad=%s combined=%s multi_fine=%s multi_coarse=%s multi_normalization=%s multi_response=%s fine_p995=%s fine_mean=%s fine_max=%s coarse_p995=%s coarse_mean=%s coarse_max=%s subtraction_coefficient=%s final_mean=%s final_max=%s final_p995=%s response_save=%s analysis_total=%s",
+    method, quality, width, height, processorDuration(metrics.image_load_seconds),
+    processorDuration(metrics.preprocessing_seconds), processorDuration(metrics.laplacian_seconds),
+    processorDuration(metrics.tenengrad_seconds),
+    processorDuration(metrics.combined_response_seconds),
+    processorDuration(metrics.multiscale_fine_seconds),
+    processorDuration(metrics.multiscale_coarse_seconds),
+    processorDuration(metrics.multiscale_normalization_seconds),
+    processorDuration(metrics.multiscale_response_seconds),
     metrics.fine_response_p995 or "n/a",
     metrics.fine_normalized_mean or "n/a",
     metrics.fine_normalized_max or "n/a",
@@ -937,8 +926,8 @@ local function analyzeQuality(session, quality, method, imagePath, width, height
     metrics.final_response_mean or "n/a",
     metrics.final_response_max or "n/a",
     metrics.final_response_p995 or "n/a",
-    metrics.response_save_seconds or "n/a",
-    metrics.analysis_total_seconds or "n/a"))
+    processorDuration(metrics.response_save_seconds),
+    processorDuration(metrics.analysis_total_seconds)))
   return responsePath
 end
 
@@ -963,13 +952,13 @@ local function generateMask(session, quality, method, responsePath,
   end
   session.masks[key] = maskPath
   local metrics = processorMetrics(output)
-  Log.logInfo("FocusMask", string.format(
-    "Mask method=%s quality=%s dimensions=%dx%d sensitivity=%d response_p995=%s noise_floor=%s peak=%s threshold=%s coverage=%s response_load=%ss mask_generation=%ss png_output=%ss",
+  Log.logDebug("FocusMask", string.format(
+    "Mask method=%s quality=%s dimensions=%dx%d sensitivity=%d response_p995=%s noise_floor=%s peak=%s threshold=%s coverage=%s response_load=%s mask_generation=%s png_output=%s",
     method, quality, width, height, sensitivity, metrics.response_p995 or "n/a",
     metrics.noise_floor or "n/a", metrics.peak or "n/a",
     metrics.threshold or "n/a", metrics.coverage or "n/a",
-    metrics.response_map_load_seconds or "n/a",
-    metrics.mask_generation_seconds or "n/a", metrics.png_output_seconds or "n/a"))
+    processorDuration(metrics.response_map_load_seconds),
+    processorDuration(metrics.mask_generation_seconds), processorDuration(metrics.png_output_seconds)))
   return maskPath
 end
 
@@ -981,7 +970,8 @@ local function displayAsset(session, path, width, height)
   local w, h = session.displayWidth, session.displayHeight
   local result, state = path, "direct"
   if width ~= w or height ~= h then
-    result = session.displayImages[path]
+    local displayKey = qualityKey(w, h) .. ":" .. path
+    result = session.displayImages[displayKey]
     state = "hit"
     if not result or not LrFileUtils.exists(result) then
       state = "miss"
@@ -994,7 +984,7 @@ local function displayAsset(session, path, width, height)
         cleanupTrackedResource(session, result)
         error(err)
       end
-      session.displayImages[path] = result
+      session.displayImages[displayKey] = result
     end
   end
   Log.logDebug("FocusMask", string.format(
@@ -1008,6 +998,7 @@ local function generateComposite(session, quality, method, imagePath, alphaPath,
     width, height, sensitivity, opacityPercent, color, colorChange)
   local key = responseCacheKey(session, method, width, height) .. "-s"
     .. tostring(sensitivity) .. "-o" .. tostring(opacityPercent)
+  key = key .. "-d" .. qualityKey(session.displayWidth, session.displayHeight)
   local colors = WIN_ENV and { color } or OVERLAY_COLOR_NAMES
   local compositePaths = session.composites[key] or {}
   session.composites[key] = compositePaths
@@ -1029,7 +1020,7 @@ local function generateComposite(session, quality, method, imagePath, alphaPath,
   end
   local outputPaths = {}
   for _, name in ipairs(colors) do
-    local suffix = colorChange and LrUUID.generateUUID() or key
+    local suffix = LrUUID.generateUUID()
     local outputPath = LrPathUtils.child(session.tempPath,
       "focusmask-" .. session.id .. "-composite-" .. suffix .. "-" .. string.lower(name) .. ".png")
     outputPaths[#outputPaths + 1] = outputPath
@@ -1045,13 +1036,13 @@ local function generateComposite(session, quality, method, imagePath, alphaPath,
   end
   for i, name in ipairs(colors) do compositePaths[name] = outputPaths[i] end
   local metrics = processorMetrics(output)
-  Log.logInfo("FocusMask", string.format(
-    "Composite variants method=%s quality=%s dimensions=%dx%d sensitivity=%d opacity=%d%% colors=%d image_load=%ss compositing=%ss png_output_total=%ss",
+  Log.logDebug("FocusMask", string.format(
+    "Composite variants method=%s quality=%s dimensions=%dx%d sensitivity=%d opacity=%d%% colors=%d image_load=%s compositing=%s png_output_total=%s",
     method, quality, width, height, sensitivity,
     opacityPercent,
     #colors,
-    metrics.image_load_seconds or "n/a", metrics.compositing_seconds or "n/a",
-    metrics.png_output_seconds or "n/a"))
+    processorDuration(metrics.image_load_seconds), processorDuration(metrics.compositing_seconds),
+    processorDuration(metrics.png_output_seconds)))
   return compositePaths
 end
 
@@ -1113,13 +1104,10 @@ local function predictViewport(session, viewerWidth, viewerHeight)
       w, h, source = 6000, 4000, "3:2 fallback"
     end
   end
+  session.predictedWidth, session.predictedHeight = w, h
   session.predictedAspect = w / h
-  session.imageAreaWidth, session.imageAreaHeight = calculateImageArea(w, h)
-  -- The fixed picture is centered inside the control-width minimum. Keep
-  -- the original bounds for projection to avoid rounding the fit twice.
-  session.pictureWidth, session.pictureHeight = fitWithin(
-    w, h, session.imageAreaWidth, session.imageAreaHeight)
-  Log.logInfo("FocusMask", string.format(
+  setPictureSize(session, session.size)
+  Log.logDebug("FocusMask", string.format(
     "%s predicted=%dx%d aspect=%.5f (%s) viewport=%dx%d", session.id,
     w, h, session.predictedAspect, source, session.imageAreaWidth, session.imageAreaHeight))
 end
@@ -1139,16 +1127,12 @@ local function initializeSource(session)
   session.sourceExportId = LrPathUtils.removeExtension(LrPathUtils.leafName(path))
   session.sourceWidth, session.sourceHeight = width, height
   local difference = math.abs(width / height / session.predictedAspect - 1)
-  local fitWidth, fitHeight = session.imageAreaWidth, session.imageAreaHeight
-  if difference >= 1e-9 then
-    fitWidth, fitHeight = session.pictureWidth, session.pictureHeight
-  end
-  session.displayWidth, session.displayHeight = fitWithin(width, height, fitWidth, fitHeight)
-  Log.logInfo("FocusMask", string.format(
+  setAnalysisSize(session)
+  setDisplaySize(session)
+  Log.logDebug("FocusMask", string.format(
     "%s JPEG=%dx%d aspect=%.5f displayed=%dx%d%s", session.id, width, height,
     width / height, session.displayWidth, session.displayHeight,
     difference > 0.005 and " (aspect prediction differs by more than 0.5%)" or ""))
-  session.normalWidth, session.normalHeight = qualityDimensions(session, "Normal")
 end
 
 local function formatDimensions(width, height)
@@ -1162,11 +1146,12 @@ end
   Export one full-resolution source, show Standard/High/Max views derived from
   that source, and clean every session file after the floating window closes.
 ------------------------------------------------------------------------------]]
-function FocusMask.showDialog(photo, markerInputs, viewerWidth, viewerHeight)
+function FocusMask.showDialog(photo, markerInputs, viewerWidth, viewerHeight, captureInfo)
   if not photo then
     return false, "A Lightroom photo object is required"
   end
 
+  local startedAt = clock()
   local session
   local dialogOk, dialogError = LrTasks.pcall(function()
     local pluginPrefs = LrPrefs.prefsForPlugin(nil)
@@ -1177,11 +1162,20 @@ function FocusMask.showDialog(photo, markerInputs, viewerWidth, viewerHeight)
       session.markerInputs = markerInputs
       context:addCleanupHandler(function() requestClose(session) end)
       local initialQuality = dialogSettings.quality
+      session.size = pluginPrefs.focusMaskWindowSize or maxSize
+      if not FocusPointPrefs.focusMaskSize(session.size) or session.size > maxSize or session.size < 1 then
+        session.size = maxSize
+      end
+      resolveDisplay(session, pluginPrefs.focusMaskDisplay,
+        pluginPrefs.secondScreenMode and pluginPrefs.photoViewAspectRatio or 0)
       predictViewport(session, viewerWidth, viewerHeight)
       local name = metadata(photo, "fileName") or "Photograph"
       local copy = metadata(photo, "copyName")
-      local title = "Focus Mask — " .. name .. (copy and (" (" .. copy .. ")") or "")
+      local photoLabel = name .. (copy and (" (" .. copy .. ")") or "")
+      local title = "Focus Mask — " .. photoLabel .. (captureInfo and captureInfo.titleSuffix or "")
       local properties = LrBinding.makePropertyTable(context)
+      properties.size = session.size
+      properties.sizeLabel = FocusPointPrefs.focusMaskSize(session.size).name
       properties.quality = initialQuality
       properties.qualityEnabled = false
       properties.method = "Laplacian"
@@ -1792,6 +1786,11 @@ function FocusMask.showDialog(photo, markerInputs, viewerWidth, viewerHeight)
         -- interrupt Lightroom before the processing worker is even posted.
         properties.opacityEnabled = true
         properties.sensitivityEnabled = true
+        Log.logInfo("FocusMask", string.format(
+          "Mask ready for %s (%.2f seconds, quality=%s, sensitivity=%d, analysis=%dx%d)",
+          photoLabel, clock() - startedAt,
+          displayedQuality == "Normal" and "Standard" or displayedQuality,
+          displayedSensitivity, displayedWidth, displayedHeight))
         Log.flush()
         session.traceUpdates = pluginPrefs.loggingLevel == "DEBUG" or pluginPrefs.loggingLevel == "FULL"
         trace("ready")
@@ -1807,270 +1806,475 @@ function FocusMask.showDialog(photo, markerInputs, viewerWidth, viewerHeight)
         -- Keep the error and Close button available until dismissal.
       end
 
-      local f = LrView.osFactory()
-      local imageView = f:picture {
-        width = session.pictureWidth, height = session.pictureHeight,
-        value = LrView.bind { key = "displayPath", object = properties },
-        place_horizontal = 0.5, place_vertical = 0.5,
-      }
-      -- Windows static_text paints an opaque native background. Keep the
-      -- lettering and fill together in one RGB image for each stage.
-      local progressImages = {}
-      for operation, caption in pairs(PROCESS_CAPTION) do
-        progressImages[caption] = _PLUGIN:resourceId(
-          "assets/imgs/focusmask-progress-" .. operation .. ".png")
+      -- The property table, analysis and worker ownership outlive individual views.
+      -- A target shadows only display state. Shared files are always tracked by
+      -- the owner, and cancellation remains visible across every processor yield.
+      local function prepareSize(index)
+        local target = setmetatable({ owner = session, markerGeometry = false,
+          onProcess = false, size = index }, { __index = session })
+        setPictureSize(target, index)
+        setDisplaySize(target)
+        local analysis = session.derivedImages[qualityKey(displayedWidth, displayedHeight)]
+        if displayedWidth == session.sourceWidth and displayedHeight == session.sourceHeight then
+          analysis = session.sourcePath
+        end
+        local mask = properties.maskPath
+        assert(analysis and LrFileUtils.exists(analysis) and mask and LrFileUtils.exists(mask),
+          "Analysis files unavailable. Reopen Focus Mask.")
+        target.image = displayAsset(target, analysis, displayedWidth, displayedHeight)
+        if session.closing then return end
+        target.variants = generateComposite(target, displayedQuality, displayedMethod,
+          target.image, mask, displayedWidth, displayedHeight, displayedSensitivity,
+          displayedOpacity, properties.color)
+        if session.closing then return end
+        local base = properties.showMask and target.variants[properties.color] or target.image
+        target.path = base
+        if session.markerGeometryAvailable then
+          prepareMarkerGeometry(target)
+          if session.closing then return end
+          if properties.showFocusPoints then
+            local marked = session.markerCompositeCache[base]
+            if not marked or not LrFileUtils.exists(marked) then
+              marked = renderMarkerComposite(target, base, target.displayWidth, target.displayHeight)
+              session.markerCompositeCache[base] = marked
+            end
+            target.path = marked
+          end
+        end
+        assert(target.path and LrFileUtils.exists(target.path), "Missing resized image")
+        return target
       end
-      local progress = f:picture {
-        value = LrView.bind {
-          key = "caption", object = properties,
-          transform = function(caption) return progressImages[caption] end,
-        },
-        visible = LrView.bind { key = "progressVisible", object = properties },
-        -- The progress PNGs are drawn at twice the intended display size.
-        width = 240, height = 38, frame_width = 0,
-        fill_horizontal = 0, fill_vertical = 0,
-        place_horizontal = 0.5, place_vertical = 0.5,
-      }
-      local errorNotice = f:static_text {
-        title = LrView.bind { key = "noticeText", object = properties },
-        tooltip = LrView.bind { key = "noticeText", object = properties },
-        visible = LrView.bind { key = "noticeVisible", object = properties },
-        width = math.min(540, session.imageAreaWidth), height = 60,
-        alignment = "center", place_horizontal = 0.5, place_vertical = 0.5,
-        text_color = LrColor(1, 0.25, 0.05),
-        mouse_down = function()
-          if not session.closing and properties.ready then properties.noticeVisible = false end
-        end,
-      }
 
-      local methodControl = f:row {
-        fill_horizontal = 0,
-        margin = 0,
-        spacing = 4,
-        f:static_text { title = "Method:", fill_horizontal = 0 },
-        f:popup_menu {
-          fill_horizontal = 0,
-          bind_to_object = properties,
-          value = LrView.bind { key = "method", object = properties },
-          enabled = LrView.bind { key = "methodEnabled", object = properties },
-          items = {
-            { title = "Laplacian", value = "Laplacian" },
-            { title = "Tenengrad", value = "Tenengrad" },
-            { title = "Multi-scale Tenengrad", value = "Multi-scale Tenengrad" },
-            { title = "Combined", value = "Combined" },
+      local function selectedSize()
+        return math.max(1, math.min(maxSize, math.floor(properties.size + 0.5)))
+      end
+
+      local function settled()
+        return properties.sensitivity == displayedSensitivity
+          and opacityPercentFromStep(properties.opacityStep) == displayedOpacity
+      end
+
+      local function resize(dialog, index)
+        local started, calls = clock(), session.calls
+        changing = true
+        updateEnabled(false)
+        properties.showFocusPointsEnabled = false
+        properties.ready = false
+        imageJob = {}
+        beginStage(imageJob, PROCESS_CAPTION.resize)
+        runWorker(session, function()
+          local ok, target = LrTasks.pcall(prepareSize, index)
+          if session.closing or not dialog.alive then return end
+          imageJob = nil
+          changing = false
+          syncProgress()
+          updateEnabled(true)
+          properties.ready = true
+          properties.showFocusPointsEnabled = session.markerGeometryAvailable
+          if selectedSize() ~= index or not settled() then dialog.retry = true; return end
+          if not ok then
+            properties.size = session.size
+            properties.sizeLabel = FocusPointPrefs.focusMaskSize(session.size).name
+            notice("Window resize failed: " .. tostring(target))
+            Log.logWarn("FocusMask", properties.statusText)
+            return
+          end
+          dialog.target = target
+          target.startedAt, target.closedAt, target.callsUsed = started, clock(), session.calls - calls
+          dialog.handles.close()
+        end)
+      end
+
+      -- Never disable the focused size slider or post tasks from its callback.
+      -- One watcher per live dialog coalesces changes, including during preparation.
+      local function watchSize(dialog)
+        local wanted, deadline = session.size, nil
+        while dialog.alive and not session.closing and not dialog.target do
+          LrTasks.sleep(0.05)
+          if session.closing or not dialog.alive or dialog.target then return end
+          local current = selectedSize()
+          local immediate = dialog.stepSize == current
+          dialog.stepSize = nil
+          if immediate or current ~= wanted or dialog.retry then
+            dialog.retry = false
+            wanted = current
+            properties.sizeLabel = FocusPointPrefs.focusMaskSize(current).name
+            deadline = immediate and 0 or clock() + SIZE_IDLE_DELAY
+          end
+          if deadline and clock() >= deadline and properties.ready and not changing
+              and not resetting and session.activeWorkers == 0 and settled() then
+            deadline = nil
+            if wanted ~= session.size then resize(dialog, wanted) end
+          end
+        end
+      end
+
+      local function buildContents(dialog)
+        local f = LrView.osFactory()
+        local imageView = f:picture {
+          width = session.pictureWidth, height = session.pictureHeight,
+          value = LrView.bind { key = "displayPath", object = properties },
+          place_horizontal = 0.5, place_vertical = 0.5,
+        }
+        -- Windows static_text paints an opaque native background. Keep the
+        -- lettering and fill together in one RGB image for each stage.
+        local progressImages = {}
+        for operation, caption in pairs(PROCESS_CAPTION) do
+          progressImages[caption] = _PLUGIN:resourceId(
+            "assets/imgs/focusmask-progress-" .. operation .. ".png")
+        end
+        local progress = f:picture {
+          value = LrView.bind {
+            key = "caption", object = properties,
+            transform = function(caption) return progressImages[caption] end,
           },
-          width = 190,
-        },
-      }
-      local qualityControl = f:row {
-        place_vertical = 0.5,
-        fill_horizontal = 0,
-        margin = 0,
-        spacing = 4,
-        f:static_text {
-          place_vertical = 0.5,
-          title = "Quality:",
-          tooltip = "Select the resolution used to generate the Focus Mask. Higher quality provides more detail but requires more processing time.",
+          visible = LrView.bind { key = "progressVisible", object = properties },
+          -- The progress PNGs are drawn at twice the intended display size.
+          width = 240, height = 38, frame_width = 0,
+          fill_horizontal = 0, fill_vertical = 0,
+          place_horizontal = 0.5, place_vertical = 0.5,
+        }
+        local errorNotice = f:static_text {
+          title = LrView.bind { key = "noticeText", object = properties },
+          tooltip = LrView.bind { key = "noticeText", object = properties },
+          visible = LrView.bind { key = "noticeVisible", object = properties },
+          width = math.min(540, session.imageAreaWidth), height = 60,
+          alignment = "center", place_horizontal = 0.5, place_vertical = 0.5,
+          text_color = LrColor(1, 0.25, 0.05),
+          mouse_down = function()
+            if not session.closing and properties.ready then properties.noticeVisible = false end
+          end,
+        }
+
+        local methodControl = f:row {
           fill_horizontal = 0,
-        },
-        f:popup_menu {
-          place_vertical = 0.5,
-          fill_horizontal = 0,
-          bind_to_object = properties,
-          tooltip = "Select the resolution used to generate the Focus Mask. Higher quality provides more detail but requires more processing time.",
-          value = LrView.bind { key = "quality", object = properties },
-          enabled = LrView.bind { key = "qualityEnabled", object = properties },
-          items = {
-            { title = "Standard", value = "Normal" },
-            { title = "High", value = "High" },
-            { title = "Max", value = "Max" },
+          margin = 0,
+          spacing = 4,
+          f:static_text { title = "Method:", fill_horizontal = 0 },
+          f:popup_menu {
+            fill_horizontal = 0,
+            bind_to_object = properties,
+            value = LrView.bind { key = "method", object = properties },
+            enabled = LrView.bind { key = "methodEnabled", object = properties },
+            items = {
+              { title = "Laplacian", value = "Laplacian" },
+              { title = "Tenengrad", value = "Tenengrad" },
+              { title = "Multi-scale Tenengrad", value = "Multi-scale Tenengrad" },
+              { title = "Combined", value = "Combined" },
+            },
+            width = 190,
           },
-        },
-      }
-      local sensitivityControl = f:row {
-        place_vertical = 0.5,
-        fill_horizontal = 0,
-        margin = 0,
-        spacing = 4,
-        f:static_text {
+        }
+        local compact = session.imageAreaWidth < 1000
+        local menuLabelWidth = compact and LrView.share("maskMenuLabel") or nil
+        local menuWidth = compact and LrView.share("maskMenu") or nil
+        local sliderLabelWidth = compact and LrView.share("maskSliderLabel") or nil
+        local qualityControl = f:row {
           place_vertical = 0.5,
-          title = "Sensitivity:",
-          tooltip = "Adjust how much image detail is highlighted. Higher values include more areas; lower values highlight only stronger sharpness responses.",
           fill_horizontal = 0,
-        },
-        f:slider {
+          margin = 0,
+          spacing = 4,
+          f:static_text {
+            place_vertical = 0.5,
+            title = "Quality:",
+            width = menuLabelWidth,
+            tooltip = "Select the resolution used to generate the Focus Mask.\nHigher quality provides more detail but requires more processing time.",
+            fill_horizontal = 0,
+          },
+          f:popup_menu {
+            width = menuWidth,
+            place_vertical = 0.5,
+            fill_horizontal = 0,
+            bind_to_object = properties,
+            tooltip = "Select the resolution used to generate the Focus Mask.\nHigher quality provides more detail but requires more processing time.",
+            value = LrView.bind { key = "quality", object = properties },
+            enabled = LrView.bind { key = "qualityEnabled", object = properties },
+            items = {
+              { title = "Standard", value = "Normal" },
+              { title = "High", value = "High" },
+              { title = "Max", value = "Max" },
+            },
+          },
+        }
+        local sensitivityControl = f:row {
           place_vertical = 0.5,
+          fill_horizontal = 0,
+          margin = 0,
+          spacing = 4,
+          f:static_text {
+            place_vertical = 0.5,
+            title = "Sensitivity:",
+            width = sliderLabelWidth,
+            tooltip = "Adjust how much image detail is highlighted.\nHigher values include more areas; lower values highlight only stronger sharpness responses.",
+            fill_horizontal = 0,
+          },
+          f:slider {
+            place_vertical = 0.5,
+            fill_horizontal = 0,
+            bind_to_object = properties,
+            tooltip = "Adjust how much image detail is highlighted.\nHigher values include more areas; lower values highlight only stronger sharpness responses.",
+            value = LrView.bind { key = "sensitivity", object = properties },
+            min = LAP_SENSITIVITY_MIN,
+            max = LAP_SENSITIVITY_MAX,
+            integral = true,
+            width = 100,
+            enabled = LrView.bind {
+              key = "sensitivityEnabled", object = properties,
+            },
+          },
+          f:static_text {
+            place_vertical = 0.5,
+            bind_to_object = properties,
+            title = LrView.bind {
+              key = "sensitivity",
+              object = properties,
+              transform = function(value) return tostring(value) end,
+            },
+            tooltip = "Adjust how much image detail is highlighted.\nHigher values include more areas; lower values highlight only stronger sharpness responses.",
+            width = compact and 36 or 22,
+            alignment = "center",
+            fill_horizontal = 0,
+          },
+        }
+        local showMaskControl = f:checkbox {
+          place_vertical = 0.5,
+          title = "Show Mask",
+          tooltip = "Show or hide the Focus Mask overlay.",
           fill_horizontal = 0,
           bind_to_object = properties,
-          tooltip = "Adjust how much image detail is highlighted. Higher values include more areas; lower values highlight only stronger sharpness responses.",
-          value = LrView.bind { key = "sensitivity", object = properties },
-          min = LAP_SENSITIVITY_MIN,
-          max = LAP_SENSITIVITY_MAX,
-          integral = true,
-          width = 100,
+          value = LrView.bind { key = "showMask", object = properties },
+          enabled = LrView.bind { key = "ready", object = properties },
+        }
+        local showFocusPointsControl = f:checkbox {
+          place_vertical = 0.5,
+          title = "Show Focus Points",
+          tooltip = LrView.bind {
+            key = "showFocusPointsTooltip", object = properties,
+          },
+          fill_horizontal = 0,
+          bind_to_object = properties,
+          value = LrView.bind { key = "showFocusPoints", object = properties },
           enabled = LrView.bind {
-            key = "sensitivityEnabled", object = properties,
+            key = "showFocusPointsEnabled", object = properties,
           },
-        },
-        f:static_text {
+        }
+        local colorControl = f:row {
           place_vertical = 0.5,
-          bind_to_object = properties,
-          title = LrView.bind {
-            key = "sensitivity",
-            object = properties,
-            transform = function(value) return tostring(value) end,
+          fill_horizontal = 0,
+          margin = 0,
+          spacing = 4,
+          f:static_text {
+            place_vertical = 0.5,
+            title = "Color:",
+            width = menuLabelWidth,
+            tooltip = "Select the color used for the Focus Mask overlay.",
+            fill_horizontal = 0,
           },
-          tooltip = "Adjust how much image detail is highlighted. Higher values include more areas; lower values highlight only stronger sharpness responses.",
-          width = 22,
-          alignment = "center",
-          fill_horizontal = 0,
-        },
-      }
-      local showMaskControl = f:checkbox {
-        place_vertical = 0.5,
-        title = "Show Mask",
-        tooltip = "Show or hide the Focus Mask overlay.",
-        fill_horizontal = 0,
-        bind_to_object = properties,
-        value = LrView.bind { key = "showMask", object = properties },
-        enabled = LrView.bind { key = "ready", object = properties },
-      }
-      local showFocusPointsControl = f:checkbox {
-        place_vertical = 0.5,
-        title = "Show Focus Points",
-        tooltip = LrView.bind {
-          key = "showFocusPointsTooltip", object = properties,
-        },
-        fill_horizontal = 0,
-        bind_to_object = properties,
-        value = LrView.bind { key = "showFocusPoints", object = properties },
-        enabled = LrView.bind {
-          key = "showFocusPointsEnabled", object = properties,
-        },
-      }
-      local colorControl = f:row {
-        place_vertical = 0.5,
-        fill_horizontal = 0,
-        margin = 0,
-        spacing = 4,
-        f:static_text {
-          place_vertical = 0.5,
-          title = "Color:",
-          tooltip = "Select the color used for the Focus Mask overlay.",
-          fill_horizontal = 0,
-        },
-        f:popup_menu {
-          place_vertical = 0.5,
-          fill_horizontal = 0,
-          bind_to_object = properties,
-          tooltip = "Select the color used for the Focus Mask overlay.",
-          value = LrView.bind { key = "color", object = properties },
-          enabled = LrView.bind { key = "colorEnabled", object = properties },
-          items = {
-            { title = "Green", value = "Green" },
-            { title = "Red", value = "Red" },
-            { title = "Yellow", value = "Yellow" },
-            { title = "Cyan", value = "Cyan" },
-            { title = "Magenta", value = "Magenta" },
-            { title = "White", value = "White" },
+          f:popup_menu {
+            width = menuWidth,
+            place_vertical = 0.5,
+            fill_horizontal = 0,
+            bind_to_object = properties,
+            tooltip = "Select the color used for the Focus Mask overlay.",
+            value = LrView.bind { key = "color", object = properties },
+            enabled = LrView.bind { key = "colorEnabled", object = properties },
+            items = {
+              { title = "Green", value = "Green" },
+              { title = "Red", value = "Red" },
+              { title = "Yellow", value = "Yellow" },
+              { title = "Cyan", value = "Cyan" },
+              { title = "Magenta", value = "Magenta" },
+              { title = "White", value = "White" },
+            },
           },
-        },
-      }
-      local opacityControl = f:row {
-        place_vertical = 0.5,
-        fill_horizontal = 0,
-        margin = 0,
-        spacing = 4,
-        f:static_text {
-          place_vertical = 0.5,
-          title = "Opacity:",
-          tooltip = "Adjust the transparency of the Focus Mask overlay.",
-          fill_horizontal = 0,
-        },
-        f:slider {
+        }
+        local opacityControl = f:row {
           place_vertical = 0.5,
           fill_horizontal = 0,
-          bind_to_object = properties,
-          tooltip = "Adjust the transparency of the Focus Mask overlay.",
-          value = LrView.bind { key = "opacityStep", object = properties },
-          min = 0,
-          max = (MASK_OPACITY_MAX_PERCENT - MASK_OPACITY_MIN_PERCENT)
-            / MASK_OPACITY_STEP_PERCENT,
-          integral = true,
-          width = 100,
-          enabled = LrView.bind { key = "opacityEnabled", object = properties },
-        },
-        f:static_text {
-          place_vertical = 0.5,
-          bind_to_object = properties,
-          title = LrView.bind {
-            key = "opacityStep",
-            object = properties,
-            transform = function(step)
-              return tostring(opacityPercentFromStep(step)) .. "%"
-            end,
+          margin = 0,
+          spacing = 4,
+          f:static_text {
+            place_vertical = 0.5,
+            title = "Opacity:",
+            width = sliderLabelWidth,
+            tooltip = "Adjust the opacity of the Focus Mask overlay.\nHigher values make the highlighted areas more pronounced.",
+            fill_horizontal = 0,
           },
-          tooltip = "Adjust the transparency of the Focus Mask overlay.",
-          width = 36,
-          alignment = "center",
-          fill_horizontal = 0,
-        },
-      }
-      local resetButton = f:push_button {
-        fill_horizontal = 0, place_vertical = 0.5,
-        title = "Reset to Default",
-        enabled = LrView.bind { key = "resetEnabled", object = properties },
-        action = resetToDefault,
-      }
-      local closeButton = f:push_button {
-        fill_horizontal = 0, place_vertical = 0.5,
-        title = "    Close    ", -- Match the main floating viewer's native button sizing.
-        action = function()
-          if session.closing or not session.handles then return end
-          requestClose(session)
-          session.handles.close()
-        end,
-      }
-      -- The column takes the wider of the fixed viewport and the native
-      -- controls. Only the gap before Close absorbs any surplus width.
-      local groupGap = 16
-      local controlBar = f:row {
-        margin_horizontal = 16, margin_vertical = CONTROL_BAR_PADDING_Y,
-        spacing = 0, fill_horizontal = 1,
-        f:row {
-          margin = 0, spacing = groupGap, fill_horizontal = 0, place_vertical = 0.5,
-          qualityControl, sensitivityControl, showMaskControl, colorControl,
-          opacityControl, showFocusPointsControl, resetButton,
-        },
-        f:spacer { width = groupGap, fill_horizontal = 1 },
-        closeButton,
-      }
-      local imageArea = f:view {
-        fill_horizontal = 0, place_horizontal = 0.5,
-        width = session.imageAreaWidth, height = session.imageAreaHeight,
-        margin = 0, place = "overlapping",
-        WIN_ENV and progress or imageView,
-        errorNotice,
-        WIN_ENV and imageView or progress,
-      }
-      LrDialogs.presentFloatingDialog(_PLUGIN, {
-        title = title, blockTask = true,
-        contents = f:column { spacing = 0, imageArea, controlBar },
-        onShow = function(handles)
-          if session.closing or session.started then return end
-          session.started, session.handles = true, handles
-          local protect = LrTasks.canYield() and LrTasks.pcall or pcall
-          local posted, postError = protect(runWorker, session, function()
-            local ok, err = LrTasks.pcall(initialize)
-            if not ok then failed(err) end
-          end)
-          if not posted then failed(postError) end
-        end,
-        windowWillClose = function()
-          requestClose(session)
-          session.handles = nil
-        end,
-      })
+          f:slider {
+            place_vertical = 0.5,
+            fill_horizontal = 0,
+            bind_to_object = properties,
+            tooltip = "Adjust the transparency of the Focus Mask overlay.",
+            value = LrView.bind { key = "opacityStep", object = properties },
+            min = 0,
+            max = (MASK_OPACITY_MAX_PERCENT - MASK_OPACITY_MIN_PERCENT)
+              / MASK_OPACITY_STEP_PERCENT,
+            integral = true,
+            width = 100,
+            enabled = LrView.bind { key = "opacityEnabled", object = properties },
+          },
+          f:static_text {
+            place_vertical = 0.5,
+            bind_to_object = properties,
+            title = LrView.bind {
+              key = "opacityStep",
+              object = properties,
+              transform = function(step)
+                return tostring(opacityPercentFromStep(step)) .. "%"
+              end,
+            },
+            tooltip = "Adjust the transparency of the Focus Mask overlay.",
+            width = 36,
+            alignment = "center",
+            fill_horizontal = 0,
+          },
+        }
+        local resetButton = f:push_button {
+          fill_horizontal = 0, place_vertical = 0.5,
+          title = "Reset to Default",
+          enabled = LrView.bind { key = "resetEnabled", object = properties },
+          action = resetToDefault,
+        }
+        local closeButton = f:push_button {
+          fill_horizontal = 0, place_vertical = 0.5,
+          title = "    Close    ", -- Match the main floating viewer's native button sizing.
+          action = function()
+            if session.closing or not session.handles then return end
+            requestClose(session)
+            session.handles.close()
+          end,
+        }
+        local sizeControl = WindowSizeControl.create(properties, "size", {
+          min = 1, max = maxSize,
+          label = LrView.bind { key = "sizeLabel", object = properties },
+          buttonsEnabled = LrView.bind { key = "ready", object = properties },
+          sliderEnabled = LrView.bind { key = "sensitivityEnabled", object = properties },
+          tooltip = "Drag to select a window size. Analysis resolution stays the same.",
+          onStep = function(delta)
+            if properties.ready and not session.closing then
+              dialog.stepSize = math.max(1, math.min(maxSize, selectedSize() + delta))
+              properties.size = dialog.stepSize
+            end
+          end,
+        })
+        local function gap() return f:spacer { width = 0, fill_horizontal = 1 } end
+        local sideWidth = 128  -- at least as wide as the right control
+        local header = f:row {
+          margin_horizontal = 16, margin_vertical = 4, spacing = 8, fill_horizontal = 1,
+
+          -- Match the right column so the size control stays centered.
+          f:column {
+            width = sideWidth,
+            place_vertical = 0.5,
+            f:picture {
+              value = _PLUGIN:resourceId("assets/icons/camera.png"),
+              width = 16, height = 16, frame_width = 0,
+              tooltip = captureInfo and captureInfo.tooltip or "Capture Information",
+              fill_horizontal = 0,
+            },
+          },
+
+          f:spacer { fill_horizontal = 1 },
+          f:column { place_vertical = 0.5, sizeControl },
+          f:spacer { fill_horizontal = 1 },
+
+          -- right side
+          f:column {
+            width = sideWidth,
+            place_vertical = 0.5,
+            f:row {
+              fill_horizontal = 1,
+              f:spacer { fill_horizontal = 1 },
+              showFocusPointsControl,
+            },
+          },
+        }
+        local controlBar
+        if not compact then
+          controlBar = f:row {
+            margin_horizontal = 16, margin_vertical = CONTROL_BAR_PADDING_Y,
+            spacing = 16, fill_horizontal = 1,
+            qualityControl, sensitivityControl, showMaskControl, colorControl,
+            opacityControl, gap(), resetButton, closeButton,
+          }
+        else
+          controlBar = f:column {
+            margin_horizontal = 16, margin_vertical = 8, spacing = 8, fill_horizontal = 1,
+            f:row { spacing = 8, fill_horizontal = 1,
+              qualityControl, sensitivityControl, showMaskControl },
+            f:row { spacing = 8, fill_horizontal = 1,
+              colorControl, opacityControl, gap(), resetButton, closeButton },
+          }
+        end
+        local imageArea = f:view {
+          fill_horizontal = 0, fill_vertical = 0, place_horizontal = 0.5, place_vertical = 0.5,
+          width = session.imageAreaWidth, height = session.imageAreaHeight,
+          margin = 0, place = "overlapping",
+          WIN_ENV and progress or imageView,
+          errorNotice,
+          WIN_ENV and imageView or progress,
+        }
+        return f:column {
+          spacing = 0, header,
+          f:column {
+            spacing = 0, fill_horizontal = 1, fill_vertical = 1,
+            f:spacer { fill_vertical = 1 },
+            f:row { spacing = 0, fill_horizontal = 1, gap(), imageArea, gap() },
+            f:spacer { fill_vertical = 1 },
+          },
+          controlBar,
+        }
+      end
+
+      local replacement
+      repeat
+        local dialog = { alive = true }
+        LrDialogs.presentFloatingDialog(_PLUGIN, {
+          title = title, blockTask = true, resizable = false, save_frame = "FocusMaskFrame",
+          contents = buildContents(dialog),
+          onShow = function(handles)
+            if session.closing or dialog.handles then return end
+            dialog.handles, session.handles = handles, handles
+            if replacement then
+              local shown = clock()
+              pluginPrefs.focusMaskWindowSize = session.size
+              Log.logDebug("FocusMask", string.format(
+                "%s size=%s display=%dx%d calls=%d prep_ms=%.1f close_show_ms=%.1f request_show_ms=%.1f mask=%s",
+                session.id, properties.sizeLabel, session.displayWidth, session.displayHeight,
+                replacement.callsUsed, (replacement.closedAt - replacement.startedAt) * 1000,
+                (shown - replacement.closedAt) * 1000, (shown - replacement.startedAt) * 1000,
+                LrPathUtils.leafName(properties.maskPath)))
+            else
+              local protect = LrTasks.canYield() and LrTasks.pcall or pcall
+              local posted, postError = protect(runWorker, session, function()
+                local ok, err = LrTasks.pcall(initialize)
+                if not ok then failed(err) end
+              end)
+              if not posted then failed(postError) end
+            end
+            LrTasks.startAsyncTask(function() watchSize(dialog) end)
+          end,
+          windowWillClose = function()
+            dialog.alive = false
+            if not dialog.target then requestClose(session) end
+            session.handles = nil
+          end,
+        })
+        dialog.alive = false
+        replacement = dialog.target
+        if replacement and not session.closing then
+          for _, key in ipairs { "size", "imageAreaWidth", "imageAreaHeight", "pictureWidth",
+              "pictureHeight", "displayWidth", "displayHeight", "markerGeometry" } do
+            session[key] = replacement[key]
+          end
+          properties.size = session.size
+          properties.sizeLabel = FocusPointPrefs.focusMaskSize(session.size).name
+          properties.imagePath = replacement.image
+          properties.compositePaths = replacement.variants
+          properties.compositePath = replacement.variants[properties.color]
+          properties.displayPath = replacement.path
+        end
+      until session.closing or not replacement
       requestClose(session)
     end)
 

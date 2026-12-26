@@ -579,6 +579,7 @@ local function addInfo(title, key, photo, props, metadata)
         -- special handling for compound exposure string
         local exposureTime = ExifUtils.findValue(metadata, metaKeyExposureTime)
         local fNumber      = ExifUtils.findValue(metadata, metaKeyFNumber)
+        props[metaKeyFNumber] = fNumber
         if exposureTime and fNumber then
           value = string.format("%s sec at ƒ / %s", exposureTime, fNumber)
         end
@@ -638,6 +639,46 @@ local function addInfo(title, key, photo, props, metadata)
   end
 end
 
+local function focusMaskCaptureInfo(props)
+  local function available(key)
+    local value = props[key]
+    if not value then return end
+    value = LrStringUtils.trimWhitespace(tostring(value))
+    if value ~= "" and value:upper() ~= ExifUtils.metaValueNA and value:lower() ~= "unknown" then
+      return value
+    end
+  end
+
+  local parts, lines = {}, { "Capture Information" }
+  local function append(label, value, prefix)
+    if not value then return end
+    parts[#parts + 1] = (prefix or "") .. value
+    lines[#lines + 1] = label .. ": " .. value
+  end
+
+  append("Camera", available(metaKeyCameraModel))
+  append("Focal Length", available(metaKeyFocalLength))
+  local aperture = available(metaKeyFNumber)
+  append("Aperture", aperture and ("f/" .. aperture))
+  local distance = available("Focus Distance")
+  if not distance then
+    local lower, upper = available("Focus Distance Lower"), available("Focus Distance Upper")
+    if lower and upper then
+      distance = lower == upper and lower or (lower .. "–" .. upper)
+    end
+  end
+  append("Focus Distance", distance, "FDist ")
+  local depth = available("Depth Of Field")
+  if depth then
+    -- Keep the total depth without ExifTool's parenthesized near/far limits.
+    append("Depth of Field", depth:match("^(.-)%s+%(") or depth, "DoF ")
+  end
+  return {
+    titleSuffix = #parts > 0 and (" | " .. table.concat(parts, " · ")) or "",
+    tooltip = table.concat(lines, "\n"),
+  }
+end
+
 --[[----------------------------------------------------------------------------
   public table
   createInfoView(photo, props)
@@ -646,6 +687,10 @@ end
 ------------------------------------------------------------------------------]]
 function FocusInfo.createInfoView(photo, props, metadata, funcGetImageInfo, funcGetShootingInfo, funcGetFocusInfo)
   local f = LrView.osFactory()
+
+  -- Follow mode reuses props, and some makers skip these rows entirely.
+  props["Focus Distance"], props["Focus Distance Lower"], props["Focus Distance Upper"] = nil, nil, nil
+  props["Depth Of Field"] = nil
 
   local makerImageInfo    = getMakerInfo(photo, props, metadata, funcGetImageInfo)
   local makerShootingInfo = getMakerInfo(photo, props, metadata, funcGetShootingInfo)
@@ -681,7 +726,7 @@ function FocusInfo.createInfoView(photo, props, metadata, funcGetImageInfo, func
                   makerImageInfo
               },
           },
-          f:spacer { height = 20 },
+          f:spacer { height = 10 },
           f:group_box { title = "Shooting Information", fill = 1, font = "<system/bold>", visible=false,
                         visible = LrView.bind {key = "shootInfoEnabled", object = props},
               f:column {fill = 1, fill_vertical = 0, spacing = 2,
@@ -699,7 +744,7 @@ function FocusInfo.createInfoView(photo, props, metadata, funcGetImageInfo, func
                   makerShootingInfo
              },
           },
-          f:spacer { height = 20 },
+          f:spacer { height = 10 },
           f:group_box { title = "Focus Information", fill = 1, font = "<system/bold>",
                         visible = LrView.bind {key = "focusInfoEnabled", object = props},
               makerFocusInfo
@@ -709,6 +754,7 @@ function FocusInfo.createInfoView(photo, props, metadata, funcGetImageInfo, func
       f:spacer { fill_vertical = 100 },
       pluginStatus(props.imageMagickStatus),
   }
+  props.focusMaskCaptureInfo = focusMaskCaptureInfo(props)
   return infoView
 end
 

@@ -45,6 +45,7 @@ local ExifUtils             = require 'ExifUtils'
 local FocusInfo             = require 'FocusInfo'
 local FocusPointDialog      = require 'FocusPointDialog'
 local FocusPointPrefs       = require 'FocusPointPrefs'
+local WindowSizeControl = require 'WindowSizeControl'
 local FocusMask             = require 'FocusMask'
 local GlobalDefs            = require 'GlobalDefs'
 local KeyboardLayout        = require 'KeyboardLayout'
@@ -157,7 +158,9 @@ local function showFocusPoint()
       (Without calling the close handle the window would stay open and a new one
       would be added on top with each iteration.)
     ------------------------------------------------------------------------------]]
+    local activeSizeSlider
     local function closeDialog(view, response)
+      activeSizeSlider = nil
       if floatingDialog then
         userResponse = response
         exitDialog = true
@@ -486,11 +489,12 @@ local function showFocusPoint()
     -- Bind both launch controls to the photo displayed in this viewer iteration.
     local function focusMaskAction()
       local photo, source = targetPhoto, markerSource
+      local captureInfo = props.focusMaskCaptureInfo
       local width, height = photoW, photoH
       return function()
         local markerInputs = rendererTable.captureMarkerInputs(photo, source)
         LrTasks.startAsyncTask(function()
-          FocusMask.showDialog(photo, markerInputs, width, height)
+          FocusMask.showDialog(photo, markerInputs, width, height, captureInfo)
         end)
       end
     end
@@ -722,6 +726,7 @@ local function showFocusPoint()
           f:static_text {
             title = "keyboard shortcuts " .. utfLinkSymbol,
             font  = "<system/small>",
+            alignment = "left",
             tooltip = "Learn how to use the plugin's keyboard shortcuts and familiarize yourself with its limitations and restrictions (K)",
             text_color = LrColor(0, 0.25, 1),
             immediate = true,
@@ -735,35 +740,45 @@ local function showFocusPoint()
       end
     end
 
-    local function whatsNewFAQ()
-      local f = LrView.osFactory()
+    -- Keep intermediate steps out of the settings signature watched by Follow.
+    local function windowSizeControl()
+      local initial = prefs.pluginWindowSize
+      local low, high = FocusPointPrefs.pluginWindowSizeMin, FocusPointPrefs.pluginWindowSizeMax
+      local pending, deadline = initial, nil
+      props.viewerSize = initial
+      local row, slider = WindowSizeControl.create(props, "viewerSize", {
+        min = low, max = high,
+        onStep = function(delta)
+          -- Let the watcher refresh on its next tick unless the slider moves again.
+          pending = math.max(low, math.min(high, props.viewerSize + delta))
+          deadline = 0
+          props.viewerSize = pending
+        end,
+        label = LrView.bind {
+          key = "viewerSize", object = props,
+          transform = function(index) return FocusPointPrefs.getPluginWindowSize(index) end,
+        },
+      })
 
-      return f:row {
-        spacing = 0,
-        f:static_text {
-          title = "What's new? " .. utfLinkSymbol,
-          tooltip = "Open description of new features in V4",
-          text_color = LrColor(0, 0.25, 1),
-          immediate = true,
-          mouse_down = function()
-            LrTasks.startAsyncTask(function()
-              LrHttp.openUrlInBrowser(FocusPointPrefs.urlNewFeatures)
-            end)
-          end,
-        },
-        f:spacer { width = 16 },
-        f:static_text {
-          title = "Need help? " .. utfLinkSymbol,
-          tooltip = "Open the FAQ - Frequently Asked Questions (H)",
-          text_color = LrColor(0, 0.25, 1),
-          immediate = true,
-          mouse_down = function()
-            LrTasks.startAsyncTask(function()
-              LrHttp.openUrlInBrowser(FocusPointPrefs.urlFAQ)
-            end)
-          end,
-        },
-      }
+      -- One watcher per dialog. A keyboard or external preference change wins.
+      activeSizeSlider = slider
+      LrTasks.startAsyncTask(function()
+        while activeSizeSlider == slider do
+          LrTasks.sleep(0.05)
+          if activeSizeSlider ~= slider or prefs.pluginWindowSize ~= initial
+              or (floatingDialog and exitDialog) then return end
+          if pending ~= props.viewerSize then
+            pending = props.viewerSize
+            deadline = LrDate.currentTime() + 0.75
+          elseif pending ~= initial and LrDate.currentTime() >= deadline
+              and (not floatingDialog or floatingDialogClose) then
+            prefs.pluginWindowSize = pending
+            closeDialog(slider, "refresh")
+            return
+          end
+        end
+      end)
+      return row
     end
 
     local function displayModeSelector()
@@ -796,7 +811,7 @@ local function showFocusPoint()
       local controls = {
         spacing = 0,
         f:static_text {
-          title = "Display mode:",
+          title = "Display Mode:",
           tooltip = "Select how Focus Point Viewer obtains and displays the photo.\n" ..
                     "Each mode offers a different balance of speed, image quality, and reliability.",
           font  = "<system/small>",
@@ -807,8 +822,8 @@ local function showFocusPoint()
         f:radio_button {
           title = "Direct",
           tooltip = "Direct View (D)\n" ..
-                    "Displays the photo directly through Lightroom's Develop rendering engine.\n" ..
-                    "Reflects Lightroom edits in real time.",
+                    "Displays the photo live, reflecting Lightroom edits in real time.\n" ..
+                    "Uses corner markers instead of full rectangles.",
           font  = "<system/small>",
           bind_to_object = model,
           value = modeBinding(FocusPointPrefs.displayModeDirect),
@@ -821,14 +836,13 @@ local function showFocusPoint()
         f:radio_button {
           title = "Preview",
           tooltip = "Preview Image (V)\n" ..
-                    "Uses an existing preview from Lightroom's preview cache.\n" ..
-                    "Fast, but depends on preview availability and refresh timing.",
+                    "Uses full rectangle overlays for improved marker visibility.\n" ..
+                    "Fast, but depends on Lightroom preview availability and refresh timing.",
           font  = "<system/small>",
           bind_to_object = model,
           value = modeBinding(FocusPointPrefs.displayModePreview),
           checked_value = FocusPointPrefs.displayModePreview,
           enabled = imageMagickAvailable,
-          tooltip = imageMagickAvailable and "" or "ImageMagick unavailable",
           action = action
         },
 
@@ -837,14 +851,14 @@ local function showFocusPoint()
         f:radio_button {
           title = "Export",
           tooltip = "Export Image (E)\n" ..
-                    "Uses Lightroom's Export feature to create a JPEG image.\n" ..
-                    "Slower, but provides reliable and consistent results.",
+                    "Uses full rectangle overlays for improved marker visibility.\n" ..
+                    "Applies output sharpening for improved detail visibility.\n" ..
+                    "Requires more processing time.",
           font  = "<system/small>",
           bind_to_object = model,
           value = modeBinding(FocusPointPrefs.displayModeExport),
           checked_value = FocusPointPrefs.displayModeExport,
           enabled = imageMagickAvailable,
-          tooltip = imageMagickAvailable and "" or "ImageMagick unavailable",
           action = action
         },
       }
@@ -1304,18 +1318,18 @@ local function showFocusPoint()
       }
     end
 
-    local function userManualControl()
+    local function needHelpControl()
       local f = LrView.osFactory()
       return f:row{
         spacing = 0,
         f:spacer{fill_horizontal = 1},  -- make the control appear right next to Close button
         f:static_text {
-          title = "User Manual " .. utfLinkSymbol,
+          title = "Need help? " .. utfLinkSymbol,
           text_color = LrColor("blue"),
-            tooltip = "Click to open user documentation (M)",
+          tooltip = "Open the FAQ - Frequently Asked Questions (H)",
           immediate = true,
           mouse_down = function()
-            LrTasks.startAsyncTask(function() LrHttp.openUrlInBrowser(FocusPointPrefs.urlUserManual) end)
+            LrTasks.startAsyncTask(function() LrHttp.openUrlInBrowser(FocusPointPrefs.urlFAQ) end)
           end,
         },
       }
@@ -1336,7 +1350,7 @@ local function showFocusPoint()
         f:spacer { width = 20 },
         kofiControl(),
         f:spacer { width = 20 },
-        userManualControl(),
+        needHelpControl(),
         f:spacer { width = 5 },    -- space before 'Close' button
       }
       return result
@@ -1366,7 +1380,7 @@ local function showFocusPoint()
       userResponse = LrDialogs.presentModalDialog {
         title = appName .. " (Version " .. GlobalDefs.pluginDisplayVersion .. ")",
         contents = FocusPointDialog.createDialog(
-                     photoView, infoView, kbdShortcutInput, whatsNewFAQ(), displayModeSelector()),
+                     photoView, infoView, kbdShortcutInput, windowSizeControl(), displayModeSelector(), photoW),
         accessoryView = controlPanel,
 --      save_frame = "FocusPointsModalDialogFrame",
 --      resizable  = true,
@@ -1422,7 +1436,7 @@ local function showFocusPoint()
               -- left margin
               f:spacer { width = leftMargin },
               FocusPointDialog.createDialog(
-                photoView, infoView, kbdShortcutInput, whatsNewFAQ(), displayModeSelector()),
+                photoView, infoView, kbdShortcutInput, windowSizeControl(), displayModeSelector(), photoW),
               -- right margin
               f:spacer { width = rightMargin },
             },
@@ -1738,6 +1752,7 @@ local function showFocusPoint()
         else
           userResponse = runModalDialog()
         end
+        activeSizeSlider = nil
         activeModeSelector = nil
         if userResponse == "refresh" then
           traceMode("Viewer returned refresh, mode=" .. tostring(prefs.displayMode))
