@@ -1,0 +1,32 @@
+name: FB-001b C1 ARM64 wheel
+on:
+  push:
+    branches: [fb001b-phase-c]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  wheel:
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12.10'
+          architecture: arm64
+      - name: Build and verify headless wheel
+        shell: bash
+        run: |
+          set -eo pipefail
+          mkdir evidence
+          bash phase-c/build.sh 2>&1 | tee evidence/run.log
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: fb001b-c1-arm64
+          path: evidence/
+          retention-days: 30
+          compression-level: 0
