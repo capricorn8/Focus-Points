@@ -9,6 +9,10 @@ readonly IM_VERSION="7.1.2-37"
 readonly IM_SHA256="cca061f7a353652c837f5d47c7aef95b33b41aa3583073a04e24620bba9cfe7f"
 readonly JPEG_TURBO_VERSION="3.1.3"
 readonly JPEG_TURBO_SHA256="075920b826834ac4ddf97661cc73491047855859affd671d52079c6867c1c6c0"
+readonly PNG_VERSION=1.6.59
+readonly PNG_SHA256=2540302a1844ad2b2b501977abecfa850f265f97b78f065a712ab4074a89f5b5
+readonly Z_VERSION=1.4
+readonly Z_SHA256=02dd159783677a749c04adbdd02b55b8a2bcc7e054f51b76b549199a916ad584
 readonly MIN_MACOS_VERSION="${MACOSX_DEPLOYMENT_TARGET:-14.0}"
 
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
@@ -107,6 +111,36 @@ cmake --install "$build_dir/jpeg-build"
 [[ -f "$jpeg_prefix/lib/libjpeg.a" ]] \
   || fail "Static libjpeg archive was not produced: $jpeg_prefix/lib/libjpeg.a"
 
+# Keep the PNG dependencies private. Do not enable ImageMagick's ZIP delegate.
+png_prefix="$build_dir/png-static"
+curl --fail --location --retry 3 "https://github.com/madler/zlib/releases/download/v$Z_VERSION/zlib-$Z_VERSION.tar.gz" -o "$work_dir/z.tar.gz"
+curl --fail --location --retry 3 "https://codeload.github.com/pnggroup/libpng/tar.gz/refs/tags/v$PNG_VERSION" -o "$work_dir/png.tar.gz"
+printf '%s  %s\n' "$Z_SHA256" "$work_dir/z.tar.gz" "$PNG_SHA256" "$work_dir/png.tar.gz" | shasum -a 256 -c -
+tar -xzf "$work_dir/z.tar.gz" -C "$build_dir"
+tar -xzf "$work_dir/png.tar.gz" -C "$build_dir"
+for source in "zlib-$Z_VERSION" "libpng-$PNG_VERSION"; do
+  if [[ "$source" == zlib-* ]]; then
+    options=(-DZLIB_BUILD_SHARED=OFF -DZLIB_BUILD_STATIC=ON -DZLIB_BUILD_TESTING=OFF)
+  else
+    options=(-DPNG_SHARED=OFF -DPNG_STATIC=ON -DPNG_TESTS=OFF -DPNG_TOOLS=OFF
+      "-DZLIB_LIBRARY=$png_prefix/lib/libz.a" "-DZLIB_INCLUDE_DIR=$png_prefix/include")
+  fi
+  cmake -S "$build_dir/$source" -B "$build_dir/$source-build" \
+    -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES=arm64 \
+    -DCMAKE_OSX_DEPLOYMENT_TARGET="$MIN_MACOS_VERSION" \
+    -DCMAKE_INSTALL_PREFIX="$png_prefix" "${options[@]}"
+  cmake --build "$build_dir/$source-build" --parallel
+  cmake --install "$build_dir/$source-build"
+done
+# Use absolute archives to prevent discovery of Homebrew or SDK alternatives.
+export PNG_CFLAGS="-I$png_prefix/include"
+export PNG_LIBS="$png_prefix/lib/libpng16.a $png_prefix/lib/libz.a"
+[[ -s "$png_prefix/lib/libpng16.a" && -s "$png_prefix/lib/libz.a" ]] || fail "Static PNG dependencies missing"
+# The PNG coder also registers MNG and JNG. Keep those formats unavailable.
+sed -i '' 's/  return(MagickImageCoderSignature);/  (void) UnregisterMagickInfo("MNG"); (void) UnregisterMagickInfo("JNG"); return(MagickImageCoderSignature);/' "$im_source/coders/png.c"
+sed -i '' 's/" jng"/""/' "$im_source/MagickCore/version.c"
+sed -i '' 's/MAGICK_DELEGATES="$MAGICK_DELEGATES jng"/:/' "$im_source/configure"
+
 install_prefix="$build_dir/imagemagick-install"
 for configure_path in "$build_dir" "$im_source" "$jpeg_prefix" "$install_prefix"; do
   [[ "$configure_path" != *' '* ]] \
@@ -159,7 +193,7 @@ configure_log="$diagnostics_dir/configure.log"
     --without-openexr \
     --without-openjp2 \
     --without-pango \
-    --without-png \
+    --with-png=yes \
     --without-raqm \
     --without-raw \
     --without-rsvg \
@@ -196,6 +230,7 @@ validate_configure_row "Static" "libraries" "--enable-static=yes" "yes"
 validate_configure_row "Module" "support" "--with-modules=no" "no"
 validate_configure_row "Quantum" "depth" "--with-quantum-depth=16" "16"
 validate_configure_row "JPEG" "v1" "--with-jpeg=yes" "yes"
+validate_configure_row "PNG" "" "--with-png=yes" "yes"
 validate_configure_row "OpenMP" "" "--enable-openmp=no" "no"
 
 (
@@ -261,11 +296,15 @@ else
 fi
 [[ -s "$jpeg_source/README.ijg" ]] \
   || fail "libjpeg-turbo IJG notice file is missing: $jpeg_source/README.ijg"
+cp "$build_dir/libpng-$PNG_VERSION/LICENSE" "$distribution/LICENSE-libpng"
+cp "$build_dir/zlib-$Z_VERSION/LICENSE" "$distribution/LICENSE-zlib"
 cp "$jpeg_source/README.ijg" "$distribution/README.ijg"
 cat > "$distribution/NOTICE.txt" <<EOF
 Focus-Points ImageMagick macOS ARM64 distribution
 
 ImageMagick $IM_VERSION license: LICENSE-ImageMagick
+libpng $PNG_VERSION license: LICENSE-libpng
+zlib $Z_VERSION license: LICENSE-zlib
 libjpeg-turbo $JPEG_TURBO_VERSION license: LICENSE-libjpeg-turbo.md
 
 This software is based in part on the work of the Independent JPEG Group.
@@ -352,6 +391,19 @@ EOF
   [[ "$dimensions" == "JPEG 600x400" ]] \
     || fail "Expected JPEG 600x400 output after reading and processing the input; got $dimensions"
 
+  local fixture="$script_dir/../focus-mask-test.png"
+  local png="$test_dir/Maske Grün.png" jpg="$test_dir/Größe.jpg"
+  [[ "$(shasum -a 256 "$fixture" | awk '{print $1}')" == 725406d5e8af2413e629bc34e6720e74bb986698d4042bd10850b8820dc98009 ]] || fail "Wrong Focus Mask fixture"
+  cp "$fixture" "$png"
+  sed -e "1c\\
+-read \"$png\"
+" -e "\$c\\
+-write \"$jpg\"
+" "$script_file" > "$script_file.png-test"
+  "$magick" -script "$script_file.png-test"
+  [[ "$("$magick" identify -format '%m %wx%h %Q' "$jpg")" == 'JPEG 600x400 85' ]] || fail "PNG viewer conversion failed"
+  echo "Focus Mask PNG viewer script passed"
+
   local format_output
   if ! format_output="$("$magick" -list format 2>&1)"; then
     printf 'Complete ImageMagick format list (%s):\n%s\n' "$magick" "$format_output"
@@ -378,6 +430,7 @@ EOF
   ' <<<"$format_output" \
     || fail "JPEG format list lacks a JPEG identifier with read/write capability; inspect the complete format list above."
 
+  if grep -Eq '^[[:space:]]*(MNG|JNG)[* ]' <<<"$format_output"; then fail "Unexpected network graphics format"; fi
   local configure_output
   mkdir -p "$test_dir/isolated home"
   if ! configure_output="$(env -u MAGICK_HOME -u MAGICK_CONFIGURE_PATH \
@@ -455,6 +508,8 @@ for required_member in \
     macos-arm64/share/ImageMagick-7/configure.xml \
     macos-arm64/LICENSE-ImageMagick \
     macos-arm64/LICENSE-libjpeg-turbo.md \
+    macos-arm64/LICENSE-libpng \
+    macos-arm64/LICENSE-zlib \
     macos-arm64/README.ijg \
     macos-arm64/NOTICE.txt; do
   grep -Fxq "$required_member" <<<"$archive_listing" \
