@@ -235,10 +235,10 @@ function Write-PluginScript {
 }
 
 function Test-MarkerColors {
-    param([string]$Executable, [string]$Image)
+    param([string]$Executable, [string]$Image, [int[]]$Yellow = @(255,255,0))
     foreach ($Sample in @(
         @{X=100;Y=100;RGB=@(255,0,0)},
-        @{X=160;Y=120;RGB=@(255,255,0)},
+        @{X=160;Y=120;RGB=$Yellow},
         @{X=420;Y=85;RGB=@(0,0,255)}
     )) {
         # identify -format decodes the JPEG and evaluates the pixel. Neither TXT nor
@@ -415,7 +415,8 @@ function Test-Distribution {
     Write-PluginScript $ScriptFile $Png $Jpg '600x600' 20
     Invoke-Checked $Exe @('-script',$ScriptFile)
     if ((Invoke-MagickCapture $Exe @('identify','-format','%m %wx%h %Q',$Jpg)) -ne 'JPEG 600x400 85') { throw 'PNG viewer conversion failed' }
-    Test-MarkerColors $Exe $Jpg
+    # 2px yellow on dark blue, Q85 4:2:0: locked renderer reference EAFA5C.
+    Test-MarkerColors $Exe $Jpg @(234,250,92)
     Write-Host 'Focus Mask PNG viewer script passed'
     Write-Host "JPEG script smoke test passed: $Info"
 }
