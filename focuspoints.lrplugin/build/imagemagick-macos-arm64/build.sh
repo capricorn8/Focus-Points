@@ -133,8 +133,15 @@ for source in "zlib-$Z_VERSION" "libpng-$PNG_VERSION"; do
   cmake --install "$build_dir/$source-build"
 done
 # Use absolute archives to prevent discovery of Homebrew or SDK alternatives.
-export PNG_CFLAGS="-I$png_prefix/include"
-export PNG_LIBS="$png_prefix/lib/libpng16.a $png_prefix/lib/libz.a"
+# configure resets PNG_LIBS before calling pkg-config. Expose only libpng.
+mkdir -p "$png_prefix/private-pc"
+cat > "$png_prefix/private-pc/libpng.pc" <<EOF
+Name: libpng
+Description: Static PNG for the viewer
+Version: $PNG_VERSION
+Cflags: -I$png_prefix/include
+Libs: $png_prefix/lib/libpng16.a $png_prefix/lib/libz.a
+EOF
 [[ -s "$png_prefix/lib/libpng16.a" && -s "$png_prefix/lib/libz.a" ]] || fail "Static PNG dependencies missing"
 # The PNG coder also registers MNG and JNG. Keep those formats unavailable.
 sed -i '' 's/  return(MagickImageCoderSignature);/  (void) UnregisterMagickInfo("MNG"); (void) UnregisterMagickInfo("JNG"); return(MagickImageCoderSignature);/' "$im_source/coders/png.c"
@@ -154,7 +161,7 @@ export CFLAGS="-O2 -arch arm64 -mmacosx-version-min=$MIN_MACOS_VERSION"
 export CXXFLAGS="-O2 -arch arm64 -mmacosx-version-min=$MIN_MACOS_VERSION"
 export CPPFLAGS="-I$jpeg_prefix/include -arch arm64 -mmacosx-version-min=$MIN_MACOS_VERSION"
 export LDFLAGS="-L$jpeg_prefix/lib -arch arm64 -mmacosx-version-min=$MIN_MACOS_VERSION"
-export PKG_CONFIG_PATH="$jpeg_prefix/lib/pkgconfig"
+export PKG_CONFIG_PATH="$png_prefix/private-pc:$jpeg_prefix/lib/pkgconfig"
 export PKG_CONFIG_LIBDIR="$jpeg_prefix/lib/pkgconfig:/usr/lib/pkgconfig"
 configure_log="$diagnostics_dir/configure.log"
 
