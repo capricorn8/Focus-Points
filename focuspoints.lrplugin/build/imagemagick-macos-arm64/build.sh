@@ -144,7 +144,9 @@ Libs: $png_prefix/lib/libpng16.a $png_prefix/lib/libz.a
 EOF
 [[ -s "$png_prefix/lib/libpng16.a" && -s "$png_prefix/lib/libz.a" ]] || fail "Static PNG dependencies missing"
 # The PNG coder also registers MNG and JNG. Keep those formats unavailable.
-sed -i '' 's/  return(MagickImageCoderSignature);/  (void) UnregisterMagickInfo("MNG"); (void) UnregisterMagickInfo("JNG"); return(MagickImageCoderSignature);/' "$im_source/coders/png.c"
+# Remove the two registration blocks before compilation, without taking a nested lock.
+sed -i '' '/entry=AcquireMagickInfo("PNG","MNG",/,/RegisterMagickInfo(entry);/d
+/entry=AcquireMagickInfo("PNG","JNG",/,/RegisterMagickInfo(entry);/d' "$im_source/coders/png.c"
 sed -i '' 's/" jng"/""/' "$im_source/MagickCore/version.c"
 sed -i '' 's/MAGICK_DELEGATES="$MAGICK_DELEGATES jng"/:/' "$im_source/configure"
 

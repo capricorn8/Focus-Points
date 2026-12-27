@@ -585,10 +585,20 @@ try {
         $HeaderText += [Environment]::NewLine + '#define MAGICKCORE_JPEG_DELEGATE 1' + [Environment]::NewLine
         $HeaderText += '#define MAGICKCORE_PNG_DELEGATE 1' + [Environment]::NewLine
         # The upstream PNG coder also registers MNG/JNG. Exclude both.
-        $PngSource = Join-Path $Work 'ImageMagick\coders\png.c'
-        $PngText = [IO.File]::ReadAllText($PngSource)
-        Write-Utf8 $PngSource ($PngText.Replace('  return(MagickImageCoderSignature);',
-            '  (void) UnregisterMagickInfo("MNG"); (void) UnregisterMagickInfo("JNG"); return(MagickImageCoderSignature);'))
+        # Registration already holds the registry lock. Discard these entries before insertion.
+        $Registry = Join-Path $Work 'ImageMagick\MagickCore\magick.c'
+        $Insert = '  status=AddValueToSplayTree(magick_list,magick_info->name,magick_info);'
+        $RegistryText = [IO.File]::ReadAllText($Registry)
+        if (!$RegistryText.Contains($Insert)) { throw 'Unexpected coder registration code' }
+        $Exclude = @'
+  if (LocaleCompare(magick_info->name,"MNG") == 0 ||
+      LocaleCompare(magick_info->name,"JNG") == 0)
+    {
+      (void) DestroyMagickNode(magick_info);
+      return(MagickFalse);
+    }
+'@
+        Write-Utf8 $Registry ($RegistryText.Replace($Insert, $Exclude + [Environment]::NewLine + $Insert))
         Write-Utf8 $Header $HeaderText
 
         # GetMagickDelegates assumes Windows alone implies gslib and ps.
