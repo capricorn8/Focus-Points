@@ -532,9 +532,9 @@ try {
     $PngPrefix = Join-Path $Work 'png-install'
     $ZVersion = $Manifest.Zlib.Version
     $PngVersion = $Manifest.Libpng.Version
-    Get-PinnedDownload "https://github.com/madler/zlib/releases/download/v$ZVersion/zlib-$ZVersion.tar.gz" "$Work\z.tar.gz" $Manifest.Zlib.SHA256
+    Get-PinnedDownload "https://github.com/madler/zlib/releases/download/v$ZVersion/zlib-$ZVersion.tar.gz" "$Work\zlib-$ZVersion.tar.gz" $Manifest.Zlib.SHA256
     Get-PinnedDownload "https://codeload.github.com/pnggroup/libpng/tar.gz/refs/tags/v$PngVersion" "$Work\png.tar.gz" $Manifest.Libpng.SHA256
-    Expand-SourceArchive 'zlib' "$Work\z.tar.gz" 'gzip' "zlib-$ZVersion"
+    Expand-SourceArchive 'zlib' "$Work\zlib-$ZVersion.tar.gz" 'gzip' "zlib-$ZVersion"
     Expand-SourceArchive 'libpng' "$Work\png.tar.gz" 'gzip' "libpng-$PngVersion"
     foreach ($Source in "zlib-$ZVersion","libpng-$PngVersion") {
         $BuildDir = Join-Path $Work "$Source-build"
