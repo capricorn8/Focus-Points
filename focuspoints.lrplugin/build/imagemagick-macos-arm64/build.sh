@@ -401,7 +401,7 @@ EOF
     || fail "Expected JPEG 600x400 output after reading and processing the input; got $dimensions"
 
   local fixture="$script_dir/../focus-mask-test.png"
-  local png="$test_dir/Maske Grün.png" jpg="$test_dir/Größe.jpg"
+  local png="$test_dir/Maske GrÃ¼n.png" jpg="$test_dir/GrÃ¶ÃŸe.jpg"
   [[ "$(shasum -a 256 "$fixture" | awk '{print $1}')" == 725406d5e8af2413e629bc34e6720e74bb986698d4042bd10850b8820dc98009 ]] || fail "Wrong Focus Mask fixture"
   cp "$fixture" "$png"
   sed -e "1c\\
