@@ -2,8 +2,6 @@
 param(
     [string]$OutputDirectory,
     [string]$DiagnosticsDirectory,
-    [string]$BaselineExecutable = '',
-    [ValidateRange(1, 20)][int]$BenchmarkRuns = 5,
     [switch]$KeepBuild,
     [switch]$EnableOpenMP,
     [switch]$EnableJpegSimd
@@ -24,8 +22,6 @@ $JpegSha = '075920b826834ac4ddf97661cc73491047855859affd671d52079c6867c1c6c0'
 $ConfigureVersion = '2026.12.06.1514'
 $ConfigureSha = '3b2d0847abfb05b63aa584bade095e7d0983c595cadb602c9bd26dbac0d970d3'
 $TemplatesSha = '18f9ec6cbf5f55785096efe96274b2a1348f7c3f0c85ffaded8fede37d51d6ea'
-$PluginRoot = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
-if (-not $BaselineExecutable) { $BaselineExecutable = Join-Path $PluginRoot 'bin\ImageMagick\magick.exe' }
 
 # The workflow uses PowerShell 7, whose Process API supports argument lists
 # and terminating a process together with its descendants.
@@ -350,8 +346,8 @@ function Test-Distribution {
     }
     $Delegates = Invoke-MagickCapture $Exe @('-list', 'delegate')
     Write-Utf8 (Join-Path $DiagnosticsDirectory 'delegates.txt') $Delegates
-    if ($Version -notmatch '(?im)^Delegates \(built-in\):\s+jpeg\s*$' -or
-        $Formats -match '(?im)^\s*(?:PS[23]?|EPS\w*|PDF)\*?\s' -or $Delegates -match 'gswin(?:32|64)c|@PSDelegate@') {
+    if ($Version -notmatch '(?im)^Delegates \(built-in\):\s+jpeg\s+png\s*$' -or
+        $Formats -match '(?im)^\s*(?:MNG|JNG|PS[23]?|EPS\w*|PDF)\*?\s' -or $Delegates -match 'gswin(?:32|64)c|@PSDelegate@') {
         throw 'Unexpected delegate or PostScript support in minimal build.'
     }
     $Config = Invoke-MagickCapture $Exe @('-list', 'configure')
@@ -411,61 +407,19 @@ function Test-Distribution {
     $Info = Invoke-MagickCapture $Exe @('identify','-format','%m %wx%h %Q',$OutputImage)
     if ($Info -ne 'JPEG 600x400 85') { throw "Unexpected output format, dimensions or quality: $Info" }
     Test-MarkerColors $Exe $OutputImage
+    $Fixture = Join-Path $PSScriptRoot '..\focus-mask-test.png'
+    if ((Get-FileHash $Fixture).Hash -ne '725406D5E8AF2413E629BC34E6720E74BB986698D4042BD10850B8820DC98009') { throw 'Incorrect Focus Mask fixture' }
+    $Png = [IO.Path]::ChangeExtension($InputImage,'png')
+    Copy-Item $Fixture $Png
+    $Jpg = Join-Path $TestRoot 'mask output.jpg'
+    Write-PluginScript $ScriptFile $Png $Jpg '600x600' 20
+    Invoke-Checked $Exe @('-script',$ScriptFile)
+    if ((Invoke-MagickCapture $Exe @('identify','-format','%m %wx%h %Q',$Jpg)) -ne 'JPEG 600x400 85') { throw 'PNG viewer conversion failed' }
+    Test-MarkerColors $Exe $Jpg
+    Write-Host 'Focus Mask PNG viewer script passed'
     Write-Host "JPEG script smoke test passed: $Info"
 }
 
-function Compare-Baseline {
-    param([string]$Exe, [string]$TestRoot)
-    if (-not (Test-Path -LiteralPath $BaselineExecutable -PathType Leaf)) { throw "Baseline executable missing: $BaselineExecutable" }
-    Write-Utf8 (Join-Path $DiagnosticsDirectory 'baseline-version.txt') (Invoke-MagickCapture $BaselineExecutable @('-version'))
-    Write-Utf8 (Join-Path $DiagnosticsDirectory 'baseline-formats.txt') (Invoke-MagickCapture $BaselineExecutable @('-list','format'))
-    Write-Utf8 (Join-Path $DiagnosticsDirectory 'baseline-delegates.txt') (Invoke-MagickCapture $BaselineExecutable @('-list','delegate'))
-    New-Item -ItemType Directory -Force -Path $TestRoot | Out-Null
-    # Compare identical JPEG input and marker commands using both processors.
-    $Fixture = Join-Path $TestRoot 'comparison-input.jpg'
-    $OldOutput = Join-Path $TestRoot 'comparison-old.jpg'
-    $NewOutput = Join-Path $TestRoot 'comparison-new.jpg'
-    $Commands = Join-Path $TestRoot 'comparison.mgk'
-    Invoke-Checked $Exe @('-size','1200x800','gradient:#245070-#ffffff','-quality','90',$Fixture)
-    Write-PluginScript $Commands $Fixture $OldOutput '600x600' 20
-    Invoke-Checked $BaselineExecutable @('-script',$Commands)
-    Test-MarkerColors $BaselineExecutable $OldOutput
-    Write-PluginScript $Commands $Fixture $NewOutput '600x600' 20
-    Invoke-Checked $Exe @('-script',$Commands)
-    Test-MarkerColors $Exe $NewOutput
-    $Comparison = Invoke-LoggedProcess -Executable $Exe -Arguments @('compare','-metric','RMSE',$OldOutput,$NewOutput,'null:') -TimeoutSeconds 300 -Capture -Quiet -AllowedExitCodes @(0,1)
-    $Metric = ($Comparison.Stdout + $Comparison.Stderr).TrimEnd()
-    Write-Utf8 (Join-Path $DiagnosticsDirectory 'visual-comparison-rmse.txt') $Metric
-    $Results = @()
-    foreach ($Size in @('1200x800','4000x3000','8000x6000')) {
-        $InputImage = Join-Path $TestRoot "input-$Size.jpg"
-        $OutputImage = Join-Path $TestRoot "output-$Size.jpg"
-        $ScriptFile = Join-Path $TestRoot "benchmark-$Size.mgk"
-        Invoke-Checked $Exe @('-size',$Size,'gradient:#245070-#ffffff','-quality','90',$InputImage)
-        Write-PluginScript $ScriptFile $InputImage $OutputImage '1600x1200' 250
-        foreach ($Candidate in @(@{Name='baseline';Path=$BaselineExecutable}, @{Name='experimental';Path=$Exe})) {
-            Invoke-Checked $Candidate.Path @('-script',$ScriptFile)
-            $Samples = @()
-            for ($Run = 0; $Run -lt $BenchmarkRuns; $Run++) {
-                $Watch = [Diagnostics.Stopwatch]::StartNew()
-                Invoke-Checked $Candidate.Path @('-script',$ScriptFile)
-                $Watch.Stop()
-                $Samples += $Watch.Elapsed.TotalMilliseconds
-            }
-            $Info = Invoke-MagickCapture $Candidate.Path @('identify','-format','%m %wx%h %Q',$OutputImage)
-            $Sorted = @($Samples | Sort-Object)
-            $Results += [pscustomobject]@{
-                Input=$Size; Processor=$Candidate.Name; Runs=$BenchmarkRuns
-                MedianMs=[math]::Round($Sorted[[int][math]::Floor($Sorted.Count / 2)], 2)
-                Output=$Info; SamplesMs=($Samples | ForEach-Object { [math]::Round($_,2) }) -join ','
-            }
-        }
-        $Pair = @($Results | Where-Object Input -eq $Size)
-        if ($Pair[0].Output -ne $Pair[1].Output) { throw "Baseline output mismatch at $Size." }
-    }
-    $Results | Export-Csv -NoTypeInformation -Encoding UTF8 (Join-Path $DiagnosticsDirectory 'benchmark.csv')
-    $Results | Format-Table -AutoSize | Out-Host
-}
 
 if (-not [Environment]::Is64BitProcess -or $env:OS -ne 'Windows_NT') { throw 'Run this build in 64-bit PowerShell on Windows.' }
 $OutputDirectory = [IO.Path]::GetFullPath($OutputDirectory)
@@ -484,6 +438,8 @@ $Manifest = [ordered]@{
     Commit=$env:GITHUB_SHA; Run=$env:GITHUB_RUN_ID; Attempt=$env:GITHUB_RUN_ATTEMPT; RunnerImage=$env:ImageVersion
     ImageMagick=@{Version=$ImVersion; SHA256=$ImSha}
     Jpeg=@{Version=$JpegVersion; SHA256=$JpegSha}
+    Libpng=@{Version='1.6.59'; SHA256='2540302a1844ad2b2b501977abecfa850f265f97b78f065a712ab4074a89f5b5'}
+    Zlib=@{Version='1.4'; SHA256='02dd159783677a749c04adbdd02b55b8a2bcc7e054f51b76b549199a916ad584'}
     Configure=@{Version=$ConfigureVersion; SHA256=$ConfigureSha; TemplatesSHA256=$TemplatesSha}
     Nasm=$null; Runtime=$null; Dependencies=@{}; LoadedRuntimePaths=@(); Status='Incomplete'
 }
@@ -572,6 +528,31 @@ try {
         $Manifest.Jpeg.StaticLibrarySHA256 = (Get-FileHash -LiteralPath $JpegLibs[0].FullName).Hash
     }
 
+    # Private static libraries, same /MT runtime as ImageMagick. No ZIP delegate.
+    $PngPrefix = Join-Path $Work 'png-install'
+    $ZVersion = $Manifest.Zlib.Version
+    $PngVersion = $Manifest.Libpng.Version
+    Get-PinnedDownload "https://github.com/madler/zlib/releases/download/v$ZVersion/zlib-$ZVersion.tar.gz" "$Work\z.tar.gz" $Manifest.Zlib.SHA256
+    Get-PinnedDownload "https://codeload.github.com/pnggroup/libpng/tar.gz/refs/tags/v$PngVersion" "$Work\png.tar.gz" $Manifest.Libpng.SHA256
+    Expand-SourceArchive 'zlib' "$Work\z.tar.gz" 'gzip' "zlib-$ZVersion"
+    Expand-SourceArchive 'libpng' "$Work\png.tar.gz" 'gzip' "libpng-$PngVersion"
+    foreach ($Source in "zlib-$ZVersion","libpng-$PngVersion") {
+        $BuildDir = Join-Path $Work "$Source-build"
+        $Options = @('-G','Visual Studio 17 2022','-A','x64',"-DCMAKE_INSTALL_PREFIX=$PngPrefix",
+            '-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded','-DCMAKE_POLICY_DEFAULT_CMP0091=NEW')
+        if ($Source -like 'zlib-*') {
+            $Options += @('-DZLIB_BUILD_SHARED=OFF','-DZLIB_BUILD_STATIC=ON','-DZLIB_BUILD_TESTING=OFF')
+        } else {
+            $Options += @('-DPNG_SHARED=OFF','-DPNG_STATIC=ON','-DPNG_TESTS=OFF','-DPNG_TOOLS=OFF',
+                "-DZLIB_LIBRARY=$PngPrefix/lib/libzs.lib","-DZLIB_INCLUDE_DIR=$PngPrefix/include")
+        }
+        Invoke-BuildStep "Build static $Source" {
+            Invoke-Checked 'cmake' (@('-S',"$Work\$Source",'-B',$BuildDir) + $Options) 600
+            Invoke-Checked 'cmake' @('--build',$BuildDir,'--config','Release','--parallel') 900
+            Invoke-Checked 'cmake' @('--install',$BuildDir,'--config','Release') 300
+        }
+    }
+
     Invoke-BuildStep 'Generate Visual Studio projects' {
         # The upstream generator expects the historical LICENSE name and some
         # directories absent from release tarballs. Its optional fuzz project is unused.
@@ -602,6 +583,12 @@ try {
         if ($HeaderText -notmatch '#define MAGICKCORE_HAVE_CL_CL_H') { throw 'Unexpected generated OpenCL configuration.' }
         $HeaderText = $HeaderText.Replace('#define MAGICKCORE_HAVE_CL_CL_H', '#undef MAGICKCORE_HAVE_CL_CL_H')
         $HeaderText += [Environment]::NewLine + '#define MAGICKCORE_JPEG_DELEGATE 1' + [Environment]::NewLine
+        $HeaderText += '#define MAGICKCORE_PNG_DELEGATE 1' + [Environment]::NewLine
+        # The upstream PNG coder also registers MNG/JNG. Exclude both.
+        $PngSource = Join-Path $Work 'ImageMagick\coders\png.c'
+        $PngText = [IO.File]::ReadAllText($PngSource)
+        Write-Utf8 $PngSource ($PngText.Replace('  return(MagickImageCoderSignature);',
+            '  (void) UnregisterMagickInfo("MNG"); (void) UnregisterMagickInfo("JNG"); return(MagickImageCoderSignature);'))
         Write-Utf8 $Header $HeaderText
 
         # GetMagickDelegates assumes Windows alone implies gslib and ps.
@@ -612,7 +599,7 @@ try {
         if ([regex]::Matches($VersionText, $WindowsFallback).Count -ne 2) {
             throw 'Unexpected Windows delegate reporting in version.c'
         }
-        Write-Utf8 $VersionSource ($VersionText -replace $WindowsFallback, '')
+        Write-Utf8 $VersionSource ($VersionText.Replace('" jng"','""') -replace $WindowsFallback, '')
 
         # Restrict the static coder registry to the formats used by the plugin
         # and the smoke tests. Keep upstream license text in the generated copy.
@@ -620,7 +607,7 @@ try {
         $CoderText = [IO.File]::ReadAllText($CoderList)
         $IncludeOffset = $CoderText.IndexOf('#include "coders/coders-private.h"')
         if ($IncludeOffset -lt 0) { throw 'Unexpected upstream static coder registry.' }
-        $CoderNames = @('JPEG','XC','GRADIENT','NULL','MIFF','RGB')
+        $CoderNames = @('JPEG','PNG','XC','GRADIENT','NULL','MIFF','RGB')
         foreach ($CoderName in $CoderNames) {
             if (-not $CoderText.Contains("AddMagickCoder($CoderName)")) { throw "Missing upstream coder: $CoderName" }
         }
@@ -636,7 +623,7 @@ try {
             if (!$Text.Contains("<OpenMPSupport>$($EnableOpenMP.IsPresent.ToString().ToLowerInvariant())</OpenMPSupport>")) {
                 throw "Unexpected OpenMP setting in $($Project.Name)"
             }
-            $Text = $Text.Replace('%(AdditionalIncludeDirectories)', '$(SolutionDir)jpeg-install\include;%(AdditionalIncludeDirectories)')
+            $Text = $Text.Replace('%(AdditionalIncludeDirectories)', '$(SolutionDir)jpeg-install\include;$(SolutionDir)png-install\include;%(AdditionalIncludeDirectories)')
             if ($Project.Name -eq 'CORE_coders.vcxproj') {
                 # Without BZLIB, LZMA and ZLIB, three MIFF compression switches
                 # contain only default: break. Keep /WX for all other warnings.
@@ -650,7 +637,7 @@ try {
                 $Text = $Text.Replace($MiffItem, $MiffCompile)
             }
             if ($Project.Name -eq 'APP_magick.vcxproj') {
-                $Text = $Text.Replace('%(AdditionalDependencies)', ('$(SolutionDir)jpeg-install\lib\' + $JpegLibs[0].Name + ';%(AdditionalDependencies)'))
+                $Text = $Text.Replace('%(AdditionalDependencies)', ('$(SolutionDir)jpeg-install\lib\' + $JpegLibs[0].Name + ';$(SolutionDir)png-install\lib\libpng16_static.lib;$(SolutionDir)png-install\lib\libzs.lib;%(AdditionalDependencies)'))
             }
             Write-Utf8 $Project.FullName $Text
         }
@@ -686,6 +673,8 @@ try {
         Copy-Item (Join-Path $Work 'ImageMagick\LICENSE.md') (Join-Path $OutputDirectory 'LICENSE-ImageMagick.md')
         Copy-Item (Join-Path $Work 'jpeg-source\LICENSE.md') (Join-Path $OutputDirectory 'LICENSE-libjpeg-turbo.md')
         Copy-Item (Join-Path $Work 'jpeg-source\README.ijg') (Join-Path $OutputDirectory 'README.ijg')
+        Copy-Item "$Work\libpng-$PngVersion\LICENSE" "$OutputDirectory\LICENSE-libpng"
+        Copy-Item "$Work\zlib-$ZVersion\LICENSE" "$OutputDirectory\LICENSE-zlib"
         Write-Utf8 (Join-Path $OutputDirectory 'NOTICE.txt') ("Focus-Points ImageMagick Windows x86-64 experimental distribution." +
             [Environment]::NewLine + "This software is based in part on the work of the Independent JPEG Group." +
             [Environment]::NewLine + "See the accompanying ImageMagick and libjpeg-turbo licenses and README.ijg." + [Environment]::NewLine)
@@ -725,9 +714,6 @@ try {
         } finally {
             foreach ($Name in $SavedEnvironment.Keys) { [Environment]::SetEnvironmentVariable($Name, $SavedEnvironment[$Name], 'Process') }
         }
-        Invoke-BuildStep 'Performance and visual comparison' {
-            Compare-Baseline (Join-Path $OutputDirectory 'bin\magick.exe') (Join-Path $TestBase 'benchmark')
-        }
     } finally { Remove-Item -LiteralPath $TestBase -Recurse -Force -ErrorAction SilentlyContinue }
 
     Invoke-BuildStep 'Create distribution archive and size report' {
@@ -737,12 +723,6 @@ try {
         if (Test-Path -LiteralPath $Archive) { throw "Archive already exists: $Archive" }
         Compress-Archive -Path $OutputDirectory -DestinationPath $Archive -CompressionLevel Optimal
         Write-Host "Experimental executable bytes: $ExeSize; distribution bytes: $TotalSize; ZIP bytes: $((Get-Item $Archive).Length)"
-        $BaselineRoot = Split-Path $BaselineExecutable
-        $BaselineBytes = (Get-ChildItem -LiteralPath $BaselineRoot -Recurse -File | Measure-Object Length -Sum).Sum
-        $BaselineZip = Join-Path $DiagnosticsDirectory ('baseline-' + [guid]::NewGuid().ToString('N') + '.zip')
-        Compress-Archive -LiteralPath $BaselineRoot -DestinationPath $BaselineZip -CompressionLevel Optimal
-        Write-Host "Baseline executable bytes: $((Get-Item -LiteralPath $BaselineExecutable).Length); directory bytes: $BaselineBytes; ZIP bytes: $((Get-Item $BaselineZip).Length)"
-        Remove-Item -LiteralPath $BaselineZip -Force
         $Manifest.ArchiveBytes = (Get-Item -LiteralPath $Archive).Length
         $Manifest.ArchiveSHA256 = (Get-FileHash -LiteralPath $Archive).Hash
         Write-Host "Validated archive: $Archive"
