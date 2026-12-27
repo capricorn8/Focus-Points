@@ -132,7 +132,8 @@ for source in "zlib-$Z_VERSION" "libpng-$PNG_VERSION"; do
   cmake --build "$build_dir/$source-build" --parallel
   cmake --install "$build_dir/$source-build"
 done
-# Use absolute archives to prevent discovery of Homebrew or SDK alternatives.
+# Use -L/-l as for JPEG. Absolute .a operands make libtool nest the
+# archives inside libMagickCore.a instead of linking them into magick.
 # configure resets PNG_LIBS before calling pkg-config. Expose only libpng.
 mkdir -p "$png_prefix/private-pc"
 cat > "$png_prefix/private-pc/libpng.pc" <<EOF
@@ -140,7 +141,7 @@ Name: libpng
 Description: Static PNG for the viewer
 Version: $PNG_VERSION
 Cflags: -I$png_prefix/include
-Libs: $png_prefix/lib/libpng16.a $png_prefix/lib/libz.a
+Libs: -L$png_prefix/lib -lpng16 -lz
 EOF
 [[ -s "$png_prefix/lib/libpng16.a" && -s "$png_prefix/lib/libz.a" ]] || fail "Static PNG dependencies missing"
 # The PNG coder also registers MNG and JNG. Keep those formats unavailable.
@@ -162,7 +163,7 @@ export MACOSX_DEPLOYMENT_TARGET="$MIN_MACOS_VERSION"
 export CFLAGS="-O2 -arch arm64 -mmacosx-version-min=$MIN_MACOS_VERSION"
 export CXXFLAGS="-O2 -arch arm64 -mmacosx-version-min=$MIN_MACOS_VERSION"
 export CPPFLAGS="-I$jpeg_prefix/include -arch arm64 -mmacosx-version-min=$MIN_MACOS_VERSION"
-export LDFLAGS="-L$jpeg_prefix/lib -arch arm64 -mmacosx-version-min=$MIN_MACOS_VERSION"
+export LDFLAGS="-L$jpeg_prefix/lib -L$png_prefix/lib -arch arm64 -mmacosx-version-min=$MIN_MACOS_VERSION"
 export PKG_CONFIG_PATH="$png_prefix/private-pc:$jpeg_prefix/lib/pkgconfig"
 export PKG_CONFIG_LIBDIR="$jpeg_prefix/lib/pkgconfig:/usr/lib/pkgconfig"
 configure_log="$diagnostics_dir/configure.log"
@@ -481,6 +482,10 @@ printf 'Mach-O minimum macOS version parsed from otool output: %s\n' "$deploymen
 
 linked_libraries="$(otool -L "$distribution/bin/magick")"
 printf 'Mach-O linked libraries (otool -L):\n%s\n' "$linked_libraries"
+# Also reject SDK libz if the final link bypassed the pinned static archive.
+if grep -Eq '/lib(png[0-9]*|z)(\.[0-9]+)*\.dylib[[:space:]]' <<<"$linked_libraries"; then
+  fail "PNG and zlib must be linked statically from the private build prefix."
+fi
 unexpected_libraries="$(awk 'NR > 1 && $1 !~ /^\/System\/Library\// && $1 !~ /^\/System\/Volumes\/Preboot\/Cryptexes\/OS\/System\/Library\// && $1 !~ /^\/usr\/lib\//' <<<"$linked_libraries")"
 [[ -z "$unexpected_libraries" ]] \
   || fail "Found non-system runtime library dependencies in the otool output shown above:\n$unexpected_libraries"
