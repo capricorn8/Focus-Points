@@ -27,9 +27,27 @@ DIST_ROOT="$STAGE_ROOT/dist"
 WORK_ROOT="$STAGE_ROOT/work"
 STAGED_APP="$DIST_ROOT/FocusMaskProcessor"
 
+inputs="$("$PYTHON_BIN" "$SCRIPT_DIR/inputs.py")"
+read -r OPENSSL_VERSION SOURCE DIGEST WHEEL <<< "$inputs"
+export OPENSSL_VERSION
+NATIVE="$BUILD_ROOT/openssl"
+mkdir "$NATIVE"
+(
+  cd "$NATIVE"
+  curl --proto '=https' --proto-redir '=https' -fsSL --retry 2 "$SOURCE" -o source.tar.gz
+  echo "$DIGEST  source.tar.gz" | shasum -a 256 -c -
+  tar -xzf source.tar.gz --strip-components=1
+  ./Configure darwin64-arm64-cc shared --prefix="$NATIVE/install"
+  make -j 3 build_libs > "$BUILD_ROOT/openssl-build.log" || { tail -100 "$BUILD_ROOT/openssl-build.log"; exit 1; }
+  for lib in libcrypto.3.dylib libssl.3.dylib; do
+    [[ "$(lipo -archs "$lib")" == arm64 ]]
+  done
+)
+
 "$PYTHON_BIN" -m venv "$VENV_PATH"
 "$VENV_PYTHON" -m pip install --disable-pip-version-check --no-cache-dir --upgrade "pip==26.0.1"
-"$VENV_PYTHON" -m pip install --disable-pip-version-check --no-cache-dir --only-binary=:all: --no-deps --requirement "$LOCK_FILE"
+grep -v '^opencv-python-headless==' "$LOCK_FILE" > "$BUILD_ROOT/packages.txt"
+"$VENV_PYTHON" -m pip install --disable-pip-version-check --no-cache-dir --only-binary=:all: --no-deps --constraint "$LOCK_FILE" --requirement "$BUILD_ROOT/packages.txt" "$SCRIPT_DIR/$WHEEL"
 "$VENV_PYTHON" -m pip check
 "$VENV_PYTHON" -m pip list --format=freeze
 
@@ -47,6 +65,9 @@ PYINSTALLER_ARGS=(
   --onedir
   --console
   --target-architecture arm64
+  --runtime-hook "$SCRIPT_DIR/check_runtime.py"
+  --add-binary "$NATIVE/libcrypto.3.dylib:."
+  --add-binary "$NATIVE/libssl.3.dylib:."
   --name FocusMaskProcessor
   --distpath "$DIST_ROOT"
   --workpath "$WORK_ROOT"
@@ -167,7 +188,19 @@ print(f"{stage}: verified processor, Python framework, version, binary and {coun
 PY
 }
 
+for lib in libcrypto.3.dylib libssl.3.dylib; do
+  cmp <(dwarfdump --uuid "$NATIVE/$lib" | cut -d' ' -f2) <(dwarfdump --uuid "$OUTPUT_ROOT/_internal/$lib" | cut -d' ' -f2)
+  [[ -n "$(dwarfdump --uuid "$NATIVE/$lib")" ]]
+done
 check_signatures "$OUTPUT_ROOT" staged
+# Actions' ZIP artifact transport resets executable permissions. Preserve the
+# onedir mode bits inside a tarball, then upload that archive as the artifact.
+COPYFILE_DISABLE=1 tar -czf "$PACKAGE_ARCHIVE" -C "$OUTPUT_PARENT" macos-arm64
+if [[ ! -s "$PACKAGE_ARCHIVE" ]]; then
+  echo "The downloadable processor archive was not created." >&2
+  exit 1
+fi
+
 
 SMOKE_ROOT="$BUILD_ROOT/smoke output"
 MARKER_TEST_ROOT="$SMOKE_ROOT/marker test"
@@ -286,13 +319,6 @@ PY
   done
 done
 
-# Actions' ZIP artifact transport resets executable permissions. Preserve the
-# onedir mode bits inside a tarball, then upload that archive as the artifact.
-COPYFILE_DISABLE=1 tar -czf "$PACKAGE_ARCHIVE" -C "$OUTPUT_PARENT" macos-arm64
-if [[ ! -s "$PACKAGE_ARCHIVE" ]]; then
-  echo "The downloadable processor archive was not created." >&2
-  exit 1
-fi
 ARCHIVE_TEST_ROOT="$BUILD_ROOT/archive extraction"
 mkdir -p "$ARCHIVE_TEST_ROOT"
 tar -xzf "$PACKAGE_ARCHIVE" -C "$ARCHIVE_TEST_ROOT"
@@ -305,11 +331,13 @@ check_signatures "$ARCHIVE_TEST_ROOT/macos-arm64" extracted
 ARCHIVE_MARKER_TEST_ROOT="$BUILD_ROOT/archive marker test"
 (
   cd "$WORKING_DIR"
-  "$ARCHIVE_EXECUTABLE" test-markers "$ARCHIVE_MARKER_TEST_ROOT"
+  FOCUSMASK_CHECK_OPENSSL="$OPENSSL_VERSION" "$ARCHIVE_EXECUTABLE" test-markers "$ARCHIVE_MARKER_TEST_ROOT"
 )
 assert_png "$ARCHIVE_MARKER_TEST_ROOT/markers-corner-icons-400x300.png" 400 300 3
 assert_png "$ARCHIVE_MARKER_TEST_ROOT/markers-corner-icons-400x300-overlay.png" 400 300 4
 
 echo "macOS ARM64 processor created at: $OUTPUT_ROOT"
 echo "Downloadable onedir archive created at: $PACKAGE_ARCHIVE"
-echo "All processor CLI smoke tests passed from outside the plugin directory."
+"$VENV_PYTHON" "$SCRIPT_DIR/validate_native.py" "$ARCHIVE_EXECUTABLE" "$SOURCE_IMAGE" "$BUILD_ROOT"
+"$VENV_PYTHON" "$SCRIPT_DIR/compare_m2.py" "$ARCHIVE_EXECUTABLE" "$BUILD_ROOT"
+echo "Extracted processor checks passed."
