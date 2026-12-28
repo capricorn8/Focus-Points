@@ -1,0 +1,43 @@
+name: FB-001b C2 C3 ARM64 processor
+on:
+  push:
+    branches: [fb001b-phase-c]
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  processor:
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12.10'
+          architecture: arm64
+      - name: Retrieve accepted C1 and released M2-equivalent processor
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run download 52249062112 -R "$GITHUB_REPOSITORY" -n fb001b-c1-arm64 -D previous
+          gh release download v4_preM1 -R "$GITHUB_REPOSITORY" -p 'Focus-Points-V4-PRE-M1-macOS.zip'
+      - name: Package, inspect and compare on the same runner
+        shell: bash
+        run: |
+          set -eo pipefail
+          mkdir evidence
+          sw_vers
+          python -m venv "$RUNNER_TEMP/compare"
+          py="$RUNNER_TEMP/compare/bin/python"
+          "$py" -m pip install --only-binary=:all: --no-deps numpy==2.4.4 opencv-python-headless==4.13.0.92
+          PYTHONUNBUFFERED=1 "$py" phase-c/package.py 2>&1 | tee evidence/run.log
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: fb001b-c23-arm64
+          path: evidence/
+          retention-days: 30
+          compression-level: 0
