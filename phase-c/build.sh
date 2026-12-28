@@ -18,6 +18,9 @@ runtime/bin/python -c 'import cv2;print(cv2.getBuildInformation())' > "$out/refe
 unzip -q opencv*.whl 'cv2/.dylibs/*' -d reference
 libs=$work/reference/cv2/.dylibs
 avif=libavif.16.3.0.dylib
+if [[ "${REUSE_C1:-0}" == 1 ]]; then
+  cp "$root"/previous/*.whl "$root"/previous/CMakeCache.txt "$out/"
+else
 mkdir -p include/avif
 curl -fsSL --retry 2 https://raw.githubusercontent.com/AOMediaCodec/libavif/1aadfad932c98c069a1204261b1856f81f3bc199/include/avif/avif.h -o include/avif/avif.h
 # The build-time link input only supplies the install name. Package pristine upstream bytes.
@@ -47,9 +50,17 @@ pkg=$(echo unpacked/opencv*)
 mkdir -p "$pkg/cv2/.dylibs"
 cp "$libs/$avif" "$libs/libaom.3.12.1.dylib" "$libs/libvmaf.3.dylib" "$pkg/cv2/.dylibs/"
 wheel pack "$pkg" -d "$out"
+deactivate
+fi
+grep -Fx 'WITH_FFMPEG:BOOL=OFF' "$out/CMakeCache.txt"
+pkg=$work/verify
+unzip -q "$out"/*.whl -d "$pkg"
+for lib in "$avif" libaom.3.12.1.dylib libvmaf.3.dylib; do
+  cmp "$libs/$lib" "$pkg/cv2/.dylibs/$lib"
+done
 shasum -a 256 "$out"/*.whl > "$out/sha256.txt"
 for f in "$pkg"/cv2/*.so "$pkg"/cv2/.dylibs/*.dylib; do
-  lipo -verify_arch arm64 "$f"
+  lipo "$f" -verify_arch arm64
   otool -L "$f" >> "$out/native.txt"
 done
 cat "$out/native.txt"

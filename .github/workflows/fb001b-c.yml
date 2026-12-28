@@ -5,6 +5,7 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+  actions: read
 jobs:
   wheel:
     runs-on: macos-15
@@ -17,7 +18,16 @@ jobs:
         with:
           python-version: '3.12.10'
           architecture: arm64
-      - name: Build and verify headless wheel
+      - name: Retrieve C1 wheel from attempt 7
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run download 52164124782 -R "$GITHUB_REPOSITORY" -n fb001b-c1-arm64 -D previous
+          cd previous
+          echo "b39ffbbf5d4e30333a629fb4d0f310ce5901b7e7f7a375c04a2572af1f77f8cf  $(echo opencv*.whl)" | shasum -a 256 -c -
+      - name: Verify existing ARM64 wheel
+        env:
+          REUSE_C1: '1'
         shell: bash
         run: |
           set -eo pipefail

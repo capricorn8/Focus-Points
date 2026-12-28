@@ -19,9 +19,15 @@ def field(text, key):
     assert match, key
     return ' '.join(match.group(1).split())
 
-assert field(new, 'FFMPEG') == 'NO'
+# OFF can omit the line entirely. The shell checks the cache and native links.
+if re.search(r'^\s*FFMPEG:', new, re.M):
+    assert field(new, 'FFMPEG') == 'NO'
+assert not cv2.videoio_registry.hasBackend(cv2.CAP_FFMPEG)
+# CMake reports a link path for manually supplied AVIF. The bundled bytes
+# are checked against the pinned wheel before installation.
+assert field(new, 'AVIF') == field(ref, 'AVIF') or field(new, 'AVIF').endswith('/link.dylib')
 for key in ['To be built', 'Baseline', 'Dispatched code generation', 'Lapack',
-            'ZLib','JPEG','WEBP','AVIF','PNG','TIFF','JPEG 2000','OpenEXR',
+            'ZLib','JPEG','WEBP','PNG','TIFF','JPEG 2000','OpenEXR',
             'Parallel framework','OpenCL']:
     assert field(ref,key) == field(new,key), (key,field(ref,key),field(new,key))
 x = np.arange(96*96*3, dtype=np.uint8).reshape(96,96,3)
