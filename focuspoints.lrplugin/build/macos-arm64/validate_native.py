@@ -11,6 +11,8 @@ libs = [x for x in root.rglob("*") if x.name.startswith(("libcrypto", "libssl"))
 assert set(libs) == {root / "_internal" / f"lib{x}.3.dylib" for x in ("crypto", "ssl")}, libs
 def resolved(dep, binary):
     for token, directory in (("@loader_path/", binary.parent), ("@executable_path/", exe.parent)):
+        if dep == token[:-1]:
+            return directory.resolve()
         if dep.startswith(token):
             return (directory / dep[len(token):]).resolve()
     return Path(dep)
@@ -20,6 +22,12 @@ def rpaths(binary):
     return [resolved(lines[i+2].strip().split("path ",1)[1].split(" (offset")[0], binary)
             for i,line in enumerate(lines) if line.strip() == "cmd LC_RPATH"]
 
+expected_ssl = {
+    "_ssl": {"libssl.3.dylib", "libcrypto.3.dylib"},
+    "_hashlib": {"libcrypto.3.dylib"},
+    "libssl": {"libcrypto.3.dylib"},
+}
+observed = {}
 count = 0
 with zipfile.ZipFile(work / "measure.zip", "w", zipfile.ZIP_DEFLATED) as z:
     for x in files:
@@ -31,14 +39,26 @@ with zipfile.ZipFile(work / "measure.zip", "w", zipfile.ZIP_DEFLATED) as z:
             refs = sp.check_output(["otool", "-L", x], text=True)
             print(refs)
             search = rpaths(x) + rpaths(exe)
-            # otool -L lists LC_ID_DYLIB first on a shared library.
-            own_ids = sp.check_output(["otool", "-D", x], text=True).splitlines()[1:]
+            consumer = x.name.split(".")[0]
+            if consumer in expected_ssl:
+                assert consumer not in observed, x
+                observed[consumer] = set()
+            own_ids = [line.strip() for line in sp.check_output(["otool", "-D", x], text=True).splitlines()[1:]] if x.suffix == ".dylib" else []
             for line in refs.splitlines()[1:]:
                 dep = line.strip().split(" (")[0]
-                if dep in own_ids or dep.startswith(("/usr/lib/", "/System/Library/")):
+                if dep in own_ids:
+                    continue
+                name = Path(dep).name
+                if name.startswith(("libcrypto.", "libssl.")) and consumer in expected_ssl:
+                    assert name in expected_ssl[consumer], (x, dep)
+                    assert dep == "@rpath/" + name, (x, dep)
+                    assert rpaths(x)[0] == (root / "_internal").resolve(), (x, rpaths(x))
+                    observed[consumer].add(name)
+                if dep.startswith(("/usr/lib/", "/System/Library/")):
                     continue
                 choices = [(d / dep[7:]).resolve() for d in search] if dep.startswith("@rpath/") else [resolved(dep,x)]
                 assert any(c.is_relative_to(root.resolve()) and c.is_file() for c in choices), (x,dep,choices)
+    assert observed == expected_ssl, observed
     print("files, native, compressed, unpacked", len(files), count,
           sum(i.compress_size for i in z.infolist()), sum(i.file_size for i in z.infolist()))
 

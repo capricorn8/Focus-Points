@@ -1,0 +1,48 @@
+name: Phase D - verify archived ARM64 processor
+on:
+  push:
+    branches: [phase-d-arm64-acceptance-20261228]
+    paths: ['.github/workflows/phase-d-check-archive.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  verify:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12.10'
+          architecture: arm64
+      - name: Fetch and authenticate original attempt 12 archive
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir evidence
+          endpoint="repos/$GITHUB_REPOSITORY/actions/artifacts/18081205864"
+          gh api "$endpoint" > evidence/artifact.json
+          jq -e '.workflow_run.id==52330904504 and .workflow_run.head_sha=="0adf5ba55a60cac8a48db1027b76210ae8e93327" and .id==18081205864 and .expired==false' evidence/artifact.json
+          gh api "$endpoint/zip" > original.zip
+          echo "ab0b0db3fd6b899b45ed834b2ffdb4b748b6a9058c1903ff229ece88fe9e7f98  original.zip" | shasum -a 256 -c -
+          unzip -q original.zip FocusMaskProcessor-macos-arm64.tar.gz
+          echo "3a78f85226d309b6a77096e311b4d70adb50022d6b9544ca66451cf1148e9847  FocusMaskProcessor-macos-arm64.tar.gz" > evidence/SHA256SUMS
+          shasum -a 256 -c evidence/SHA256SUMS
+      - name: Validate unchanged processor and packaged extensions
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash focuspoints.lrplugin/build/macos-arm64/reuse_archive.sh "$PWD/FocusMaskProcessor-macos-arm64.tar.gz" 2>&1 | tee evidence/native.log
+          shasum -a 256 -c evidence/SHA256SUMS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: phase-d-archive-check
+          path: evidence/
+          retention-days: 30
