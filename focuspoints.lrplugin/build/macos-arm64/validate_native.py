@@ -1,5 +1,6 @@
 """Run outside the plugin against the extracted processor and the locked source."""
 from pathlib import Path
+import struct
 import subprocess as sp
 import sys
 import zipfile
@@ -16,6 +17,28 @@ def resolved(dep, binary):
         if dep.startswith(token):
             return (directory / dep[len(token):]).resolve()
     return Path(dep)
+
+def install_id(binary):
+    # LC_ID_DYLIB is a self identifier, including for extensionless frameworks.
+    # lipo has already verified the thin ARM64 input. Keep all real load edges.
+    with binary.open("rb") as f:
+        magic, cpu, _, kind, ncmds, size, _, _ = struct.unpack("<8I", f.read(32))
+        assert (magic, cpu) == (0xfeedfacf, 0x0100000c), binary
+        commands = f.read(size)
+    offset = 0
+    ids = []
+    for _ in range(ncmds):
+        cmd, length = struct.unpack_from("<II", commands, offset)
+        assert 8 <= length <= size - offset, binary
+        if cmd == 0x0d:  # LC_ID_DYLIB
+            start, = struct.unpack_from("<I", commands, offset + 8)
+            assert 24 <= start < length, binary
+            name = commands[offset + start:offset + length].split(b"\0", 1)[0]
+            ids.append(name.decode())
+        offset += length
+    assert offset == size and len(ids) == int(kind == 6), (binary, ids)
+    return ids[0] if ids else None
+
 
 def rpaths(binary):
     lines = sp.check_output(["otool", "-l", binary], text=True).splitlines()
@@ -43,11 +66,14 @@ with zipfile.ZipFile(work / "measure.zip", "w", zipfile.ZIP_DEFLATED) as z:
             if consumer in expected_ssl:
                 assert consumer not in observed, x
                 observed[consumer] = set()
-            own_ids = [line.strip() for line in sp.check_output(["otool", "-D", x], text=True).splitlines()[1:]] if x.suffix == ".dylib" else []
-            for line in refs.splitlines()[1:]:
-                dep = line.strip().split(" (")[0]
-                if dep in own_ids:
-                    continue
+            own_id = install_id(x)
+            deps = [line.strip().split(" (compatibility version", 1)[0]
+                    for line in refs.splitlines()[1:] if line.strip()]
+            if own_id is not None:
+                # otool -L prints the ID before dependencies, even for Python.
+                assert deps and deps[0] == own_id, (x, own_id, deps)
+                deps = deps[1:]
+            for dep in deps:
                 name = Path(dep).name
                 if name.startswith(("libcrypto.", "libssl.")) and consumer in expected_ssl:
                     assert name in expected_ssl[consumer], (x, dep)

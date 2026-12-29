@@ -2,7 +2,9 @@ name: Phase D - verify archived ARM64 processor
 on:
   push:
     branches: [phase-d-arm64-acceptance-20261228]
-    paths: ['.github/workflows/phase-d-check-archive.yml']
+    paths:
+      - '.github/workflows/phase-d-check-archive.yml'
+      - 'focuspoints.lrplugin/build/macos-arm64/validate_native.py'
   workflow_dispatch:
 permissions:
   contents: read
