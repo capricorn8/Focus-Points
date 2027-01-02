@@ -336,14 +336,14 @@ local function lookupMetadata(cache, path, stamp)
       table.remove(cache, i)
       if unchanged(stamp, entry.stamp) then
         table.insert(cache, 1, entry)
-        Log.logInfo("FB-008", "hit " .. path)
+        Log.logInfo("MetadataCache", "hit " .. path)
         return copyTags(entry.tags)
       end
-      Log.logInfo("FB-008", "invalidate " .. path)
+      Log.logInfo("MetadataCache", "invalidate " .. path)
       break
     end
   end
-  Log.logInfo("FB-008", (stamp and "miss " or "bypass ") .. path)
+  Log.logInfo("MetadataCache", (stamp and "miss " or "bypass ") .. path)
 end
 
 --[[----------------------------------------------------------------------------
@@ -390,7 +390,7 @@ function ExifUtils.readMetadataAsTable(targetPhoto, cache)
       and targetPhoto:getRawMetadata("path") == path and unchanged(stamp, fileStamp(path)) then
     table.insert(cache, 1, { path = path, stamp = stamp, tags = copyTags(parsedTable) })
     if #cache > metadataLimit then
-      Log.logInfo("FB-008", "evict " .. table.remove(cache).path)
+      Log.logInfo("MetadataCache", "evict " .. table.remove(cache).path)
     end
   end
   return parsedTable

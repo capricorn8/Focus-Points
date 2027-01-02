@@ -116,7 +116,7 @@ function DefaultPointRenderer.createPhotoView(photo, photoDisplayWidth, photoDis
       if not (failure and maskRequest and maskRequest.borrowed and not maskRequest.stale
           and attempt == 1 and maskRequest.current()) then break end
       -- A damaged cached input must not force Direct fallback.
-      Log.logWarn("FB-007", "Cached render failed, retrying uncached")
+      Log.logWarn("ImageCache", "Cached render failed, retrying uncached")
       LrTasks.pcall(MogrifyUtils.cleanup)
       maskRequest, failure = nil, nil
     end

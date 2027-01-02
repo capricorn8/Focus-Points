@@ -820,7 +820,7 @@ function MogrifyUtils.createDiskImage(photo, xSize, ySize, maskColor, maskReques
   end
   -- Only explicit Mask requests enter this branch. Preview keeps its own JPEG fallback.
   if LrPrefs.prefsForPlugin(nil).displayMode == FocusPointPrefs.displayModeMask then
-    Log.logInfo("FB-005", "PNG renderer: " .. PlatformUtils.componentPath("imagemagick"))
+    Log.logInfo("FocusMask", "PNG renderer: " .. PlatformUtils.componentPath("imagemagick"))
     local timing = { start = LrDate.currentTime(), photo = photo:getFormattedMetadata("fileName") }
     -- Load lazily: FocusMask also imports DefaultPointRenderer, which imports this module.
     timing.png = require("FocusMask").createIntegratedImage(photo, timing, maskColor, maskRequest)
@@ -862,7 +862,7 @@ function MogrifyUtils.drawFocusPoints(photo, focuspointsTable)
       local valid = require("FocusMask").finishIntegratedImage(timing, photo)
       timing.finished = true
       local finished = LrDate.currentTime()
-      Log.logInfo("FB-005", string.format(
+      Log.logInfo("FocusMask", string.format(
         "photo=%s analysis_px=%dx%d export=%.3fs analysis=%.3fs mask=%.3fs composite=%.3fs imagemagick=%.3fs total=%.3fs",
         tostring(timing.photo), timing.width, timing.height, timing.export, timing.analysis,
         timing.mask, timing.composite, rendered - started, finished - timing.start))
@@ -870,7 +870,7 @@ function MogrifyUtils.drawFocusPoints(photo, focuspointsTable)
         integratedMask = nil
       end
       if not valid then
-        Log.logInfo("FB-007", "Discarding unverified or superseded render")
+        Log.logInfo("ImageCache", "Discarding unverified or superseded render")
         return false, { stage = "validation", reason = "Mask state changed" }
       end
     end

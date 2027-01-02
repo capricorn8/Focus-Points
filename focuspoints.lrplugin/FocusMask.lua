@@ -1147,14 +1147,14 @@ local function retire(cache, entry, reason)
   if entry.busy then return false end
   local ok, deleted = LrTasks.pcall(FocusMask.cleanup, entry.path)
   if not ok or not deleted then
-    Log.logWarn("FB-007", "Cleanup deferred: " .. entry.path)
+    Log.logWarn("ImageCache", "Cleanup deferred: " .. entry.path)
     return false -- still occupies its slot and bytes
   end
   for i, item in ipairs(cache) do
     if item == entry then
       table.remove(cache, i)
       cache.bytes = cache.bytes - entry.bytes
-      Log.logInfo("FB-007", string.format("%s id=%s count=%d bytes=%d",
+      Log.logInfo("ImageCache", string.format("%s id=%s count=%d bytes=%d",
         reason, tostring(entry.state.id), #cache, cache.bytes))
       break
     end
@@ -1238,7 +1238,7 @@ local function admit(cache, entry, timing)
   cache[#cache + 1] = entry
   cache.bytes = cache.bytes + bytes
   timing.retained = true
-  Log.logInfo("FB-007", string.format("store id=%s count=%d bytes=%d",
+  Log.logInfo("ImageCache", string.format("store id=%s count=%d bytes=%d",
     tostring(entry.state.id), #cache, cache.bytes))
 end
 
@@ -1266,11 +1266,11 @@ function FocusMask.finishIntegratedImage(timing, photo)
     end
   elseif ok and valid then
     local stored, err = LrTasks.pcall(admit, cache, timing.pending, timing)
-    if not stored then Log.logWarn("FB-007", "Admission failed: " .. tostring(err)) end
+    if not stored then Log.logWarn("ImageCache", "Could not cache rendered image: " .. tostring(err)) end
   elseif ok and photo then
     return false
   else
-    Log.logDebug("FB-007", "Uncached render: " .. tostring(valid))
+    Log.logDebug("ImageCache", "Uncached render: " .. tostring(valid))
   end
   return true
 end
@@ -1300,7 +1300,7 @@ function FocusMask.createIntegratedImage(photo, timing, maskColor, request)
       local started = clock()
       local checked, reason = LrTasks.pcall(lookup, request, photo, timing, recipe)
       if not checked then
-        Log.logWarn("FB-007", "Validation bypass: " .. tostring(reason))
+        Log.logWarn("ImageCache", "Cache validation failed: " .. tostring(reason))
         for _, entry in ipairs(request.cache) do
           if not entry.busy and entry.state.id == photo.localIdentifier then
             retire(request.cache, entry, "unverified")
@@ -1308,12 +1308,11 @@ function FocusMask.createIntegratedImage(photo, timing, maskColor, request)
           end
         end
       end
-      Log.logInfo("FB-007", string.format("%s id=%s reason=%s lookup=%.3fs",
+      Log.logInfo("ImageCache", string.format("%s id=%s reason=%s lookup=%.3fs",
         timing.entry and "hit" or "miss", tostring(photo.localIdentifier),
         checked and reason or "unverified", clock() - started))
       if request.stale then return nil end
       if timing.entry then
-        Log.logDebug("FB-007", "Skipped export, analysis, mask and composite")
         return timing.entry.path
       end
     end
@@ -1323,7 +1322,7 @@ function FocusMask.createIntegratedImage(photo, timing, maskColor, request)
     if shown then
       LrTasks.yield()
     else
-      Log.logWarn("FB-005", "Unable to show bezel: " .. tostring(reason))
+      Log.logWarn("FocusMask", "Unable to show bezel: " .. tostring(reason))
     end
     local start = clock()
     local path, width, height, err = FocusMask.exportPhoto(photo, session,
@@ -1349,7 +1348,7 @@ function FocusMask.createIntegratedImage(photo, timing, maskColor, request)
     return png
   end)
   local cleaned, reason = cleanupSession(session)
-  if not cleaned then Log.logWarn("FB-005", reason) end
+  if not cleaned then Log.logWarn("FocusMask", "Session cleanup failed: " .. tostring(reason)) end
   if not ok then error("Focus Mask: " .. tostring(result)) end
   return result
 end
