@@ -75,11 +75,11 @@ function MetadataDialog.showDialog(
     local contentWidth  = contentHeight * 0.7                    -- minimum width of dialog window
 
     -- Consider user-defined display scaling value on Windows
-    local scalingLevel
+    local scale
     if WIN_ENV then
-      scalingLevel = FocusPointPrefs.getDisplayScaleFactor()
-      contentHeight = contentHeight * scalingLevel
-      contentWidth  = contentWidth  * scalingLevel
+      scale         = FocusPointPrefs.getDisplayScaleFactor()
+      contentHeight = contentHeight * scale
+      contentWidth  = contentWidth  * scale
     end
 
     local filters, metadataView
@@ -324,7 +324,8 @@ function MetadataDialog.showDialog(
     Log.flush()
     result = LrDialogs.presentModalDialog {
       title = "Metadata for " .. photo:getRawMetadata("path"),
-      resizable = false,  -- resizable dialog makes no sense if scrolled view doesn't resize as well
+      resizable = false,
+      save_frame = "MetadataDialogFrame",
       cancelVerb = "< exclude >",
       actionVerb = "OK",
       otherVerb = "Open as text",

@@ -306,13 +306,60 @@ function ExifUtils.readMetadata(targetPhoto, includeGroupNames)
   end
 end
 
+-- FB-008. The viewer supplies a private MRU list. Only image-file tags
+-- belong here, never catalog state or derived display information.
+local metadataLimit = 16
+
+local function fileStamp(path)
+  local ok, attrs = LrTasks.pcall(LrFileUtils.fileAttributes, path)
+  if ok and attrs and type(attrs.fileSize) == "number" and attrs.fileSize > 0
+      and type(attrs.fileModificationDate) == "number" then
+    return { size = attrs.fileSize, modified = attrs.fileModificationDate }
+  end
+end
+
+local function unchanged(a, b)
+  return a and b and a.size == b.size and a.modified == b.modified
+end
+
+-- Values are strings. Keep the cached table private even if a delegate
+-- later starts annotating its input.
+local function copyTags(tags)
+  local copy = {}
+  for key, value in pairs(tags) do copy[key] = value end
+  return copy
+end
+
+local function lookupMetadata(cache, path, stamp)
+  for i, entry in ipairs(cache) do
+    if entry.path == path then
+      table.remove(cache, i)
+      if unchanged(stamp, entry.stamp) then
+        table.insert(cache, 1, entry)
+        Log.logInfo("FB-008", "hit " .. path)
+        return copyTags(entry.tags)
+      end
+      Log.logInfo("FB-008", "invalidate " .. path)
+      break
+    end
+  end
+  Log.logInfo("FB-008", (stamp and "miss " or "bypass ") .. path)
+end
+
 --[[----------------------------------------------------------------------------
   public table
-  readMetadataAsTable(table targetPhoto)
+  readMetadataAsTable(table targetPhoto, optional table cache)
 
   Transforms the output of readMetadata() and returns a key/value table
 ------------------------------------------------------------------------------]]
-function ExifUtils.readMetadataAsTable(targetPhoto)
+function ExifUtils.readMetadataAsTable(targetPhoto, cache)
+  local path = cache and targetPhoto:getRawMetadata("path")
+  local stamp = path and fileStamp(path)
+  if path then
+    local hit = lookupMetadata(cache, path, stamp)
+    if hit then return hit end
+  end
+
   local metadata, outputFileName = ExifUtils.readMetadata(targetPhoto, false)
   if metadata == nil then
     ExifUtils.cleanup(outputFileName)
@@ -336,6 +383,16 @@ function ExifUtils.readMetadataAsTable(targetPhoto)
   )
 
   ExifUtils.cleanup(outputFileName)
+  -- ExifTool yields. Admit only complete, successful output for a stable file.
+  if stamp and metadata:sub(-1) == "\n" and parsedTable[ExifUtils.metaKeyExifToolVersion]
+      and parsedTable["File Name"] and parsedTable["File Size"]
+      and not parsedTable.Error and not parsedTable.Warning
+      and targetPhoto:getRawMetadata("path") == path and unchanged(stamp, fileStamp(path)) then
+    table.insert(cache, 1, { path = path, stamp = stamp, tags = copyTags(parsedTable) })
+    if #cache > metadataLimit then
+      Log.logInfo("FB-008", "evict " .. table.remove(cache).path)
+    end
+  end
   return parsedTable
 end
 

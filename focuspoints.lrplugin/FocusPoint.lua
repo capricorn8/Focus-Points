@@ -45,7 +45,6 @@ local ExifUtils             = require 'ExifUtils'
 local FocusInfo             = require 'FocusInfo'
 local FocusPointDialog      = require 'FocusPointDialog'
 local FocusPointPrefs       = require 'FocusPointPrefs'
-local WindowSizeControl = require 'WindowSizeControl'
 local FocusMask             = require 'FocusMask'
 local GlobalDefs            = require 'GlobalDefs'
 local KeyboardLayout        = require 'KeyboardLayout'
@@ -55,6 +54,7 @@ local PointsRendererFactory = require 'PointsRendererFactory'
 local Straighten            = require 'Straighten'
 local Utf8                  = require 'Utf8'
 local Utils                 = require 'Utils'
+local WindowSizeControl     = require 'WindowSizeControl'
 
 --[[----------------------------------------------------------------------------
   private void
@@ -82,7 +82,7 @@ local function showFocusPoint()
     local userResponse
     local exitPlugin
     local startTimer, stopTimer
-    local exitDialog        -- per-iteration flag: end wait loop / close floating dialog
+    local exitDialog        -- close requested for this floating dialog
     local pendingNewPhoto   -- target photo set from selectionChangeObserver (auto-refresh on photo change in Library)
     local dialogIteration = 0  -- generation counter to ignore stale callbacks from previous iterations
     local floatingDialogClose  -- function to programmatically close the current floating dialog (set by onShow)
@@ -92,6 +92,7 @@ local function showFocusPoint()
     local undoTransforms = {}
     local prefs = LrPrefs.prefsForPlugin( nil )
 
+    local maskState
     local originalCropSignature, originalTransformSignature
 
     local function getCropSignature(photo)
@@ -119,25 +120,58 @@ local function showFocusPoint()
       }, "|")
     end
 
+    -- Snapshot before rendering so a Plugin Manager edit during export also refreshes Follow.
+    local function maskSignature()
+      if prefs.displayMode ~= FocusPointPrefs.displayModeMask then return "" end
+      return table.concat({ tostring(prefs.focusMaskSensitivity), tostring(maskState.color),
+        tostring(prefs.focusMaskOpacity), tostring(prefs.focusMaskDisplay) }, "|")
+    end
+
+    local renderedMaskSignature
     local function getSettingsSignature()
       return table.concat({
+        -- Display
         tostring(prefs.screenScaling),
         tostring(prefs.pluginWindowDisplay),
         tostring(prefs.pluginWindowSize),
-        tostring(prefs.photoViewAspectRatio),
-        tostring(prefs.keyboardInput),
-        tostring(prefs.truncateLongText),
-        tostring(prefs.truncateLimit),
-        tostring(prefs.straightenControls),
-        tostring(prefs.taggingControls),
-        tostring(prefs.keyboardLayout),
         tostring(prefs.displayMode),
+        tostring(prefs.previewFallback),
+        tostring(prefs.previewTimeout),
+        tostring(prefs.previewShowProgress),
+        tostring(prefs.previewProgressDelay),
+        -- Second Screen
+--      tostring(prefs.secondScreenMode),       !! won't affect the running session
+--      tostring(prefs.secondScreenBehavior),   !! won't affect the running session
+        tostring(prefs.photoViewAspectRatio),
+        -- Marker Appearance
         tostring(prefs.focusBoxColor),
         tostring(prefs.focusBoxSize),
         tostring(prefs.selectedAfPointColor),
         tostring(prefs.inactiveAfPointColor),
         tostring(prefs.faceSubjectColor),
+        -- User Interface
+        tostring(prefs.keyboardInput),
+        tostring(prefs.keyboardLayout),
+        tostring(prefs.taggingControls),
+        tostring(prefs.straightenControls),
+        tostring(prefs.truncateLongText),
+        tostring(prefs.truncateLimit),
+        -- Straightening
+        tostring(prefs.overwriteCropAngle),
+        tostring(prefs.overwriteCropAngleWarning),
+        tostring(prefs.overwriteTransform),
+        tostring(prefs.overwriteTransformWarning),
+        tostring(prefs.straightenLimits),
+        tostring(prefs.straightenLimitLow),
+        tostring(prefs.straightenLimitHigh),
+        tostring(prefs.straightenApplyBias),
+        tostring(prefs.straightenBias),
+        tostring(prefs.straightenSummaryCondition),
+        -- Focus Mask
+        maskSignature(),
+        -- Ko-fi
         tostring(prefs.hideKofiControl),
+        -- Logging and Updates settings: won't affect the running session
       }, "|")
     end
 
@@ -162,6 +196,7 @@ local function showFocusPoint()
     local function closeDialog(view, response)
       activeSizeSlider = nil
       if floatingDialog then
+        if exitDialog then return end
         userResponse = response
         exitDialog = true
         if floatingDialogClose then
@@ -236,7 +271,7 @@ local function showFocusPoint()
       end
 
       -- Windows display scaling level
-      if WIN_ENV then
+      if WIN_ENV and FocusPointPrefs.enableLegacyDisplayScaling then
         Log.logInfo("System", "Display scaling level " ..
                 math.floor(100/FocusPointPrefs.getDisplayScaleFactor() + 0.5) .. "%")
       end
@@ -342,6 +377,8 @@ local function showFocusPoint()
 
     -- Initialize logging, log system level information
     context:addCleanupHandler(Log.close)
+    local metadataCache = {}  -- FB-008: shared across dialog iterations of this viewer only.
+    local maskCache = FocusMask.newViewerCache(context)
     Log.initialize()
     PlatformUtils.logCachedAvailability()
 
@@ -355,12 +392,14 @@ local function showFocusPoint()
 
     -- To avoid nil pointer errors in case of "dirty" installation (copy new over old files)
     FocusPointPrefs.InitializePrefs(prefs)
+    maskState = FocusMask.newColorState(context, prefs)
 
     -- ImageMagick availability is independent of Focus Mask availability. The
     -- main viewer runs in an async task, so macOS platform detection is complete
     -- before these controls and shortcuts are enabled.
     local imageMagickAvailable, imageMagickUnavailableReason =
       PlatformUtils.getImageMagickAvailability()
+    local processorAvailable, processorReason = PlatformUtils.getFocusMaskAvailability()
     local photoFallbackStatus = "Direct View fallback"
     local imageMagickUnavailable = imageMagickAvailable == false
     imageMagickAvailable = imageMagickAvailable == true
@@ -388,6 +427,7 @@ local function showFocusPoint()
 
     -- Log applicaton level information (includes scale factor and app window size)
     logAppInfo()
+
 
     -- only on WIN (issue #199):
     -- if launched in Develop module switch to Library to enforce that a preview of the image is available
@@ -476,11 +516,12 @@ local function showFocusPoint()
         traceMode("Radio observer value=" .. tostring(mode))
         if mode ~= FocusPointPrefs.displayModeDirect and
             mode ~= FocusPointPrefs.displayModePreview and
-            mode ~= FocusPointPrefs.displayModeExport then
+            mode ~= FocusPointPrefs.displayModeMask then
           traceMode("Ignoring invalid radio value")
           return
         end
         if mode ~= FocusPointPrefs.displayModeDirect and not imageMagickAvailable then return end
+        if mode == FocusPointPrefs.displayModeMask and not processorAvailable then return end
         prefs.displayMode = mode
         displayModeAction(selector)
       end)
@@ -494,7 +535,7 @@ local function showFocusPoint()
       return function()
         local markerInputs = rendererTable.captureMarkerInputs(photo, source)
         LrTasks.startAsyncTask(function()
-          FocusMask.showDialog(photo, markerInputs, width, height, captureInfo)
+          FocusMask.showDialog(photo, markerInputs, width, height, captureInfo, maskState)
         end)
       end
     end
@@ -666,10 +707,10 @@ local function showFocusPoint()
           and imageMagickAvailable then
             prefs.displayMode = FocusPointPrefs.displayModePreview
             displayModeAction(view)
-          -- Display mode Export
-          elseif string.find(FocusPointPrefs.kbdShortcutsExportImage, char, 1, true)
-          and imageMagickAvailable then
-            prefs.displayMode = FocusPointPrefs.displayModeExport
+          -- Display mode Mask
+          elseif string.find(FocusPointPrefs.kbdShortcutsMaskMode, char, 1, true)
+          and imageMagickAvailable and processorAvailable then
+            prefs.displayMode = FocusPointPrefs.displayModeMask
             displayModeAction(view)
           -- Open user manual
           elseif string.find(FocusPointPrefs.kbdShortcutsUserManual, char, 1, true) then
@@ -720,14 +761,14 @@ local function showFocusPoint()
           kbdShortcutInputField(),
           f:static_text{
             title = "  <- Input for",
-            tooltip = "Place the cursor in this field to enable keyboard shortcuts",
+            tooltip = "Place the cursor in this field to enable keyboard shortcuts.",
             font  = "<system/small>",
           },
           f:static_text {
             title = "keyboard shortcuts " .. utfLinkSymbol,
             font  = "<system/small>",
             alignment = "left",
-            tooltip = "Learn how to use the plugin's keyboard shortcuts and familiarize yourself with its limitations and restrictions (K)",
+            tooltip = "Learn how to use the plugin's keyboard shortcuts (K)",
             text_color = LrColor(0, 0.25, 1),
             immediate = true,
             mouse_down = function()
@@ -748,6 +789,10 @@ local function showFocusPoint()
       props.viewerSize = initial
       local row, slider = WindowSizeControl.create(props, "viewerSize", {
         min = low, max = high,
+        font = "<system/small>",
+        minusButtonTooltip = "Decrease window size (<)",
+        plusButtonTooltip  = "Increase window size (<)",
+        sliderTooltip = "Drag to select a window size",
         onStep = function(delta)
           -- Let the watcher refresh on its next tick unless the slider moves again.
           pending = math.max(low, math.min(high, props.viewerSize + delta))
@@ -781,6 +826,18 @@ local function showFocusPoint()
       return row
     end
 
+    -- Floating dialogs already watch the working color through the settings signature.
+    local activeColorMenu
+    if not floatingDialog then
+      local function colorChanged(_, _, value)
+        local menu = activeColorMenu
+        if not menu or value == menu.color or prefs.displayMode ~= FocusPointPrefs.displayModeMask then return end
+        activeColorMenu = nil
+        closeDialog(menu.view, "refresh")
+      end
+      maskState:addObserver("color", colorChanged)
+    end
+
     local function displayModeSelector()
       local f = LrView.osFactory()
       local bind = LrView.bind
@@ -790,7 +847,7 @@ local function showFocusPoint()
         model, action = props, nil
         model.displayMode = fallbackMode or prefs.displayMode
         traceMode("Building selector mode=" .. tostring(model.displayMode) ..
-          " Preview/Export enabled=" .. tostring(imageMagickAvailable))
+          " Preview/Mask ImageMagick=" .. tostring(imageMagickAvailable))
       end
 
       local function modeBinding(checked)
@@ -808,16 +865,43 @@ local function showFocusPoint()
         }
       end
 
+      -- Fixed footprint beside the radio group, including in Direct View fallback.
+      local colors = {
+        green = LrColor(0,1,0), red = LrColor(1,0,0), yellow = LrColor(1,1,0),
+        cyan = LrColor(0,1,1), magenta = LrColor(1,0,1), white = LrColor(1,1,1),
+      }
+      local canChangeColor = model.displayMode == FocusPointPrefs.displayModeMask
+        and imageMagickAvailable and processorAvailable == true
+      local swatch = f:static_text {
+        title = string.char(0xe2, 0xac, 0x9b), -- U+25A0, monochrome square
+        width = 24, alignment = "center",
+        text_color = bind {
+          object = maskState, key = "color",
+          transform = function(value) return colors[string.lower(tostring(value))] or colors.green end,
+        },
+        tooltip = "Current Focus Mask overlay color",
+      }
+      local colorMenu = f:popup_menu {
+        items = FocusPointPrefs.maskColorItems(),
+        width_in_chars = 0.1,
+        enabled = canChangeColor,
+        value = bind { object = maskState, key = "color" },
+        tooltip = "Change the Focus Mask overlay color for better visibility against different image colors.",
+      }
+      if canChangeColor and not floatingDialog then
+        activeColorMenu = { view = colorMenu, color = maskState.color }
+      end
+
       local controls = {
         spacing = 0,
         f:static_text {
-          title = "Display Mode:",
+          title = "Mode:",
           tooltip = "Select how Focus Point Viewer obtains and displays the photo.\n" ..
                     "Each mode offers a different balance of speed, image quality, and reliability.",
           font  = "<system/small>",
         },
 
-        f:spacer { width = 8 },
+        f:spacer { width = 4 },
 
         f:radio_button {
           title = "Direct",
@@ -831,7 +915,7 @@ local function showFocusPoint()
           action = action,
         },
 
-        f:spacer { width = 8 },
+        f:spacer { width = 4 },
 
         f:radio_button {
           title = "Preview",
@@ -846,21 +930,22 @@ local function showFocusPoint()
           action = action
         },
 
-        f:spacer { width = 8 },
+        f:spacer { width = 4 },
 
         f:radio_button {
-          title = "Export",
-          tooltip = "Export Image (E)\n" ..
-                    "Uses full rectangle overlays for improved marker visibility.\n" ..
-                    "Applies output sharpening for improved detail visibility.\n" ..
-                    "Requires more processing time.",
-          font  = "<system/small>",
+          title = "Mask",
+          tooltip = "Focus Mask (M)\n" ..
+                    (processorReason or "Combines focus point markers with a Focus Mask to show both where the camera focused and which areas of the image exhibit sharp detail."),
+          font = "<system/small>",
           bind_to_object = model,
-          value = modeBinding(FocusPointPrefs.displayModeExport),
-          checked_value = FocusPointPrefs.displayModeExport,
-          enabled = imageMagickAvailable,
-          action = action
+          value = modeBinding(FocusPointPrefs.displayModeMask),
+          checked_value = FocusPointPrefs.displayModeMask,
+          enabled = imageMagickAvailable and processorAvailable == true,
+          action = action,
         },
+        f:spacer { width = 3 },
+        swatch,
+        colorMenu,
       }
       if not MAC_ENV then
         local row = f:row(controls)
@@ -1290,7 +1375,7 @@ local function showFocusPoint()
       return f:push_button {
         title = "Focus Mask",
         enabled = available,
-        tooltip = available and "Open the Focus Mask dialog for this photo" or reason,
+        tooltip = available and "Open the Focus Mask dialog for this photo (F)" or reason,
         action = focusMaskAction(),
       }
     end
@@ -1382,8 +1467,8 @@ local function showFocusPoint()
         contents = FocusPointDialog.createDialog(
                      photoView, infoView, kbdShortcutInput, windowSizeControl(), displayModeSelector(), photoW),
         accessoryView = controlPanel,
---      save_frame = "FocusPointsModalDialogFrame",
---      resizable  = true,
+        resizable = false,
+        save_frame = "FocusPointsModalDialogFrame",
         actionVerb = "Close",
         cancelVerb = "< exclude >",
       }
@@ -1406,6 +1491,7 @@ local function showFocusPoint()
       -- state of the current iteration.
       dialogIteration = dialogIteration + 1
       local myIteration = dialogIteration
+      local closingConfirmed = false
 
       -- Helper that closes the currently shown floating dialog (if any).
       -- The close handle is provided by Lightroom via the onShow callback.
@@ -1473,17 +1559,20 @@ local function showFocusPoint()
       end
 
       local function requestRefresh()
+        if myIteration ~= dialogIteration or exitDialog then return end
         userResponse = "refresh"
         exitDialog = true
         dismissFloatingDialog()
       end
 
 
+      -- Check before starting the watcher so a discarded render cannot leave a watcher behind.
+      if renderedMaskSignature ~= maskSignature() then return "refresh" end
+      local previousSettingsSignature = getSettingsSignature()
       LrTasks.startAsyncTask(function()
 
         local previousCropSignature      = getCropSignature(targetPhoto)
         local previousTransformSignature = getTransformSignature(targetPhoto)
-        local previousSettingsSignature  = getSettingsSignature()
 
         while myIteration == dialogIteration do
 
@@ -1556,8 +1645,8 @@ local function showFocusPoint()
       LrDialogs.presentFloatingDialog(_PLUGIN, {
         title = appName .. " (Version " .. GlobalDefs.pluginDisplayVersion .. ")",
         contents = dialogContents(),
-        block_task = true,
-        resizable = true,
+        blockTask = true,
+        resizable = false,
         save_frame = "FocusPointsFloatingDialogFrame",
         -- onShow gives us the close/toFront handles for this dialog instance.
         -- We need 'close' to programmatically dismiss the window when the
@@ -1565,13 +1654,16 @@ local function showFocusPoint()
         -- otherwise a new window would be stacked on top of the old one
         -- on every iteration of the outer loop.
         onShow = function(callForward)
-          if myIteration ~= dialogIteration then return end
+          if myIteration ~= dialogIteration or closingConfirmed then return end
           floatingDialogClose = callForward and callForward.close
+          -- A settings or selection change can precede onShow.
+          if exitDialog then dismissFloatingDialog() end
         end,
-        -- User closed the floating dialog via window close button:
+        -- Both programmatic dismissal and the title bar close button arrive here.
         windowWillClose = function()
           if myIteration ~= dialogIteration then return end
-          floatingDialogClose = nil  -- already closing, no need to call close()
+          closingConfirmed = true
+          floatingDialogClose = nil
           if not exitDialog then
             userResponse = "ok"
             exitDialog = true
@@ -1595,11 +1687,8 @@ local function showFocusPoint()
           end
         end,
       })
-      -- Block this task here while the floating dialog is alive.
-      -- Every callback that wants the dialog to close must set
-      -- 'exitDialog = true' AND dismiss the floating dialog
-      -- (closeDialog(), selectionChangeObserver, windowWillClose).
-      while not exitDialog do
+      -- If presentation returns early, wait for Lightroom to acknowledge closure.
+      while not closingConfirmed do
         LrTasks.sleep(0.1)
       end
 
@@ -1642,6 +1731,23 @@ local function showFocusPoint()
       end
 
       -- Save Crop and Transform settings for selected photo to detect whether there any updates while it is displayed
+      renderedMaskSignature      = maskSignature()
+      local maskRequest
+      -- At most one restart for an unstable source. If it keeps changing,
+      -- let the normal uncached pipeline handle the next attempt.
+      if maskCache.retryPhoto == targetPhoto then
+        maskCache.retryPhoto = nil
+      elseif prefs.displayMode == FocusPointPrefs.displayModeMask then
+        local aspect = prefs.secondScreenMode and prefs.photoViewAspectRatio or 0
+        maskRequest = { cache = maskCache }
+        maskCache.current = maskRequest
+        maskRequest.current = function()
+          return maskCache.current == maskRequest and not activePhotoChanged()
+            and renderedMaskSignature == maskSignature()
+            and aspect == (prefs.secondScreenMode and prefs.photoViewAspectRatio or 0)
+            and LrApplication.activeCatalog():getPath() == catalog:getPath()
+        end
+      end
       originalCropSignature      = getCropSignature(targetPhoto)
       originalTransformSignature = getTransformSignature(targetPhoto)
 
@@ -1660,7 +1766,7 @@ local function showFocusPoint()
           rendererTable = PointsRendererFactory.createRenderer(targetPhoto)
           if rendererTable then
 
-            metadata = ExifUtils.readMetadataAsTable(targetPhoto)
+            metadata = ExifUtils.readMetadataAsTable(targetPhoto, metadataCache)
             if activePhotoChanged() then
               userResponse = "refresh"
               break
@@ -1669,8 +1775,10 @@ local function showFocusPoint()
             if metadata then
 
               local failure
-              photoView, markerSource, failure = rendererTable.createPhotoView(targetPhoto, photoW, photoH, metadata)
-              if activePhotoChanged() then
+              photoView, markerSource, failure = rendererTable.createPhotoView(
+                targetPhoto, photoW, photoH, metadata, maskState.color, maskRequest)
+              if activePhotoChanged() or (maskRequest and maskRequest.stale) then
+                photoView = nil
                 rendererTable.cleanup()
                 userResponse = "refresh"
                 break
@@ -1692,6 +1800,11 @@ local function showFocusPoint()
 
               -- Update the roll and crop angle display
               initializeStraightenControl(targetPhoto)
+              if maskRequest and activePhotoChanged() then
+                maskRequest.stale, photoView, errorMsg = true, nil, nil
+                rendererTable.cleanup()
+                break
+              end
             else
               errorMsg = "Unable to read the photo's metadata using ExifTool"
             end
@@ -1729,7 +1842,14 @@ local function showFocusPoint()
       if skipMainWindow then
         -- A fatal error has occured for the current image, "Exit" the plugin operation or
         -- "Continue" with the next image as per last user response
-        if userResponse == "previous" then
+        if maskRequest and maskRequest.stale then
+          -- Restart the whole view, including metadata and AF geometry.
+          if activePhotoChanged() then
+            needSyncWithFilmStrip()
+          else
+            maskCache.retryPhoto = targetPhoto
+          end
+        elseif userResponse == "previous" then
           previousPhoto()
         else
           nextPhoto()
@@ -1754,6 +1874,7 @@ local function showFocusPoint()
         end
         activeSizeSlider = nil
         activeModeSelector = nil
+        activeColorMenu = nil
         if userResponse == "refresh" then
           traceMode("Viewer returned refresh, mode=" .. tostring(prefs.displayMode))
         end

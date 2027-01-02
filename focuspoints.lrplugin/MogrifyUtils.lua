@@ -34,6 +34,7 @@ local LrFileUtils       = import 'LrFileUtils'
 local LrPathUtils       = import 'LrPathUtils'
 local LrPrefs           = import 'LrPrefs'
 local LrTasks           = import 'LrTasks'
+local LrUUID            = import 'LrUUID'
 
 -- Required Lua definitions
 local FocusPointPrefs   = require 'FocusPointPrefs'
@@ -49,6 +50,7 @@ local tempFileName
 local tempThumbName
 local resizeParams
 local previewReady
+local integratedMask  -- FB-005, owned by the current disk-image render
 
 -- Map marker colors to specific tones used by Mogrify.
 local colorMap = {
@@ -194,7 +196,8 @@ local function createMagickScript(photo, params)
   local file
   local success, errorText = pcall(function()
     file = assert(io.open(scriptName, "w"))
-    assert(file:write('-read ', quoteMagickScriptValue(imageFileName), "\n"))
+    local input = integratedMask and integratedMask.png or imageFileName
+    assert(file:write('-read ', quoteMagickScriptValue(input), "\n"))
     assert(file:write(params, "\n"))
     assert(file:write('-write ', quoteMagickScriptValue(imageFileName), "\n"))
     local closed, closeError = file:close()
@@ -396,12 +399,8 @@ end
 ------------------------------------------------------------------------------]]
 local function writeToDisk(photo, xSize, ySize)
   local prefs = LrPrefs.prefsForPlugin( nil )
-  if  prefs.displayMode == FocusPointPrefs.displayModeExport
-  or (prefs.secondScreenMode and prefs.displayMode == FocusPointPrefs.displayModePreview
-                            and LrApplicationView.getCurrentModuleName() == "develop") then
-    if MAC_ENV and prefs.displayMode == FocusPointPrefs.displayModePreview then
-      Log.logDebug("Mogrify", "Preview -> Export: Second Screen in Develop")
-    end
+  if prefs.secondScreenMode and LrApplicationView.getCurrentModuleName() == "develop" then
+    if MAC_ENV then Log.logDebug("Mogrify", "Preview -> Export: Second Screen in Develop") end
     return exportPhoto(photo, xSize, ySize)
   else
     return exportPreview(photo, xSize, ySize)
@@ -655,7 +654,7 @@ function exportPhoto(photo, xSize, ySize)
     -- getImageFileName can return w/o result if the current file has been deleted in Second Screen mode
     local errorText = "Internal error: Image of deleted photo cannot be exported."
     Log.logWarn("Mogrify", errorText)
-    return nil, FocusPointPrefs.displayModeExport, errorText
+    return nil, FocusPointPrefs.displayModeFallback, errorText
   end
 
   local exportSettings = {
@@ -691,11 +690,7 @@ function exportPhoto(photo, xSize, ySize)
   -- Trigger the progress notification to disappear
   previewReady = true
 
-  local imageSource = FocusPointPrefs.displayModeExport
-  local prefs = LrPrefs.prefsForPlugin( nil )
-  if prefs.displayMode ~= FocusPointPrefs.displayModeExport then
-    imageSource = FocusPointPrefs.displayModeFallback
-  end
+  local imageSource = FocusPointPrefs.displayModeFallback
 
   -- Check whether Export was successful
   if not LrFileUtils.exists(exportFileName) then
@@ -816,12 +811,26 @@ end
   xSize: width in pixel of the create temporary photo
   ySize: height in pixel of the create temporary photo
 ------------------------------------------------------------------------------]]
-function MogrifyUtils.createDiskImage(photo, xSize, ySize)
+function MogrifyUtils.createDiskImage(photo, xSize, ySize, maskColor, maskRequest)
   local available, unavailableReason =
     PlatformUtils.getImageMagickAvailability()
   if available ~= true then
     return nil, LrPrefs.prefsForPlugin(nil).displayMode, unavailableReason or
       "ImageMagick is unavailable."
+  end
+  -- Only explicit Mask requests enter this branch. Preview keeps its own JPEG fallback.
+  if LrPrefs.prefsForPlugin(nil).displayMode == FocusPointPrefs.displayModeMask then
+    Log.logInfo("FB-005", "PNG renderer: " .. PlatformUtils.componentPath("imagemagick"))
+    local timing = { start = LrDate.currentTime(), photo = photo:getFormattedMetadata("fileName") }
+    -- Load lazily: FocusMask also imports DefaultPointRenderer, which imports this module.
+    timing.png = require("FocusMask").createIntegratedImage(photo, timing, maskColor, maskRequest)
+    if not timing.png then return nil, FocusPointPrefs.displayModeMask, "Superseded mask" end
+    integratedMask = timing
+    if timing.entry then maskRequest.borrowed = true end
+    tempFileName = LrPathUtils.child(LrPathUtils.getStandardFilePath("temp"),
+      "focusmask-view-" .. LrUUID.generateUUID() .. ".jpg")
+    mogrifyResize(xSize, ySize)
+    return tempFileName, FocusPointPrefs.displayModeMask
   end
   local fileName, displayMode, errorText = writeToDisk (photo, xSize, ySize)
   if fileName then
@@ -838,13 +847,33 @@ end
   See 'DefaultPointRenderer.prepareRendering' for a description of the table)
 ------------------------------------------------------------------------------]]
 function MogrifyUtils.drawFocusPoints(photo, focuspointsTable)
+  local timing = integratedMask
+  local started = timing and LrDate.currentTime()
   local params = buildDrawParams(focuspointsTable)
+  if timing and not params then params = "" end  -- resize even without markers
   local jpegQuality = "-quality 85"  -- 85 produces file sizes close to the requestJpegThumbnail() result
   if params ~= nil then
     params = resizeParams .. params .. jpegQuality
     Log.logInfo("Mogrify", "Resizing image, drawing focus points and visualization frames")
     local ok, failure = mogrifyExecute(photo, params)
     if not ok then return false, failure end
+    if timing then
+      local rendered = LrDate.currentTime()
+      local valid = require("FocusMask").finishIntegratedImage(timing, photo)
+      timing.finished = true
+      local finished = LrDate.currentTime()
+      Log.logInfo("FB-005", string.format(
+        "photo=%s analysis_px=%dx%d export=%.3fs analysis=%.3fs mask=%.3fs composite=%.3fs imagemagick=%.3fs total=%.3fs",
+        tostring(timing.photo), timing.width, timing.height, timing.export, timing.analysis,
+        timing.mask, timing.composite, rendered - started, finished - timing.start))
+      if timing.entry or timing.retained or cleanupFile(timing.png, "Focus Mask composite") then
+        integratedMask = nil
+      end
+      if not valid then
+        Log.logInfo("FB-007", "Discarding unverified or superseded render")
+        return false, { stage = "validation", reason = "Mask state changed" }
+      end
+    end
     return true, params:find("-draw ", 1, true) and "rendered" or "no-markers"
   end
   local valid, reason = validateJpeg(tempFileName)
@@ -860,6 +889,14 @@ end
   Delete the temporary file (created by 'MogrifyUtils.exportToDisk')
 ------------------------------------------------------------------------------]]
 function MogrifyUtils.cleanup()
+  if integratedMask then
+    if integratedMask.entry and not integratedMask.finished then
+      require("FocusMask").finishIntegratedImage(integratedMask, nil)
+    elseif not integratedMask.entry and not integratedMask.retained then
+      cleanupFile(integratedMask.png, "Focus Mask composite")
+    end
+    integratedMask = nil
+  end
   if tempFileName then
     if macDiagnostics() then
       Log.logDebug("Mogrify", "Releasing viewer image " .. tempFileName)

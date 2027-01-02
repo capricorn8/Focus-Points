@@ -69,12 +69,12 @@ local OPACITY_IDLE_DELAY = 0.9
 -- form part of the Combined response-map cache identity.
 local COMBINED_LAPLACIAN_WEIGHT = 0.5
 local COMBINED_TENENGRAD_WEIGHT = 0.5
-local OVERLAY_COLOR_NAMES = { "Green", "Red", "Yellow", "Cyan", "Magenta", "White" }
 local RETAINED_QUALITY_PREF = "focusMaskRetainedQuality"
 local RETAINED_SENSITIVITY_PREF = "focusMaskRetainedSensitivity"
-local RETAINED_COLOR_PREF = "focusMaskRetainedColor"
 local RETAINED_SHOW_FOCUS_POINTS_PREF = "focusMaskRetainedShowFocusPoints"
 local RETAINED_OPACITY_PREF = "focusMaskRetainedOpacity"
+
+local NBSP = "\194\160"
 
 local function opacityPercentFromStep(step)
   return MASK_OPACITY_MIN_PERCENT + step * MASK_OPACITY_STEP_PERCENT
@@ -105,6 +105,35 @@ local function colorFromPreference(value)
   return colorNames[string.lower(tostring(value or ""))]
 end
 
+-- One working color for the viewer and all mask windows opened from it.
+-- Only the Plugin Manager edits the default. Persist overrides only when requested.
+function FocusMask.newColorState(context, prefs)
+  local state = LrBinding.makePropertyTable(context)
+  local function defaultColor()
+    return string.lower(colorFromPreference(prefs.focusMaskColor) or "Green")
+  end
+  local retained = prefs.focusMaskRetainDialogChanges and colorFromPreference(prefs.focusMaskRetainedColor)
+  state.color = retained and string.lower(retained) or defaultColor()
+  local function remember()
+    if prefs.focusMaskRetainDialogChanges then
+      if prefs.focusMaskRetainedColor ~= state.color then prefs.focusMaskRetainedColor = state.color end
+    end
+  end
+  local function defaultChanged()
+    if not prefs.focusMaskRetainDialogChanges or not prefs.focusMaskRetainedColor then
+      state.color = defaultColor()
+    end
+  end
+  state:addObserver("color", remember)
+  prefs:addObserver("focusMaskColor", defaultChanged)
+  prefs:addObserver("focusMaskRetainDialogChanges", remember)
+  context:addCleanupHandler(function()
+    prefs:removeObserver("focusMaskColor", defaultChanged)
+    prefs:removeObserver("focusMaskRetainDialogChanges", remember)
+  end)
+  return state
+end
+
 local function configuredDialogDefaults(prefs)
   FocusPointPrefs.InitializePrefs(prefs)
   return {
@@ -112,6 +141,7 @@ local function configuredDialogDefaults(prefs)
     sensitivity = prefs.focusMaskSensitivity,
     color = colorFromPreference(prefs.focusMaskColor) or "Green",
     opacity = prefs.focusMaskOpacity,
+    showFocusPoints = prefs.focusMaskShowFocusPoints,
   }
 end
 
@@ -119,9 +149,8 @@ local function initialDialogSettings(prefs, configuredDefaults)
   local settings = {
     quality = configuredDefaults.quality,
     sensitivity = configuredDefaults.sensitivity,
-    color = configuredDefaults.color,
-    showFocusPoints = false,
     opacity = configuredDefaults.opacity,
+    showFocusPoints = configuredDefaults.showFocusPoints,
   }
 
   if prefs.focusMaskRetainDialogChanges then
@@ -137,8 +166,6 @@ local function initialDialogSettings(prefs, configuredDefaults)
       settings.sensitivity = retainedSensitivity
     end
 
-    settings.color = colorFromPreference(prefs[RETAINED_COLOR_PREF])
-      or settings.color
     if type(prefs[RETAINED_SHOW_FOCUS_POINTS_PREF]) == "boolean" then
       settings.showFocusPoints = prefs[RETAINED_SHOW_FOCUS_POINTS_PREF]
     end
@@ -149,7 +176,7 @@ local function initialDialogSettings(prefs, configuredDefaults)
   return settings
 end
 
--- Publish all five scalar values together, without yielding or rewriting
+-- Publish the dialog-only settings together, without yielding or rewriting
 -- unchanged preferences on each slider step. No session table escapes.
 local function retainDialogSettings(prefs, settings)
   if not prefs.focusMaskRetainDialogChanges then return end
@@ -158,7 +185,6 @@ local function retainDialogSettings(prefs, settings)
   end
   store(RETAINED_QUALITY_PREF, settings.quality)
   store(RETAINED_SENSITIVITY_PREF, settings.sensitivity)
-  store(RETAINED_COLOR_PREF, string.lower(settings.color))
   store(RETAINED_SHOW_FOCUS_POINTS_PREF, settings.showFocusPoints)
   store(RETAINED_OPACITY_PREF, opacityPercentFromStep(settings.opacityStep))
 end
@@ -383,14 +409,15 @@ end
 
 --[[----------------------------------------------------------------------------
   public string fileName, number width, number height, string errorText
-  exportPhoto(table photo, optional table session)
+  exportPhoto(table photo, optional table session, optional number longEdge)
 
-  Export one photo as an unresized JPEG with explicit output sharpening.
+  Export one JPEG with explicit output sharpening. Only the integrated
+  viewer supplies a long-edge limit. The standalone export stays full size.
   Returns fileName, width, height on success. The session owns the JPEG.
   Standalone callers without a session must call cleanup() after use.
   On failure, returns nil, nil, nil, errorText and removes any partial export.
 ------------------------------------------------------------------------------]]
-function FocusMask.exportPhoto(photo, session)
+function FocusMask.exportPhoto(photo, session, longEdge)
   if not photo then
     return nil, nil, nil, "A Lightroom photo object is required"
   end
@@ -436,6 +463,13 @@ function FocusMask.exportPhoto(photo, session)
       LR_tokens                       = "focusmask-" .. uniqueSuffix,
       LR_extensionCase                = "lowercase",
     }
+    if longEdge then
+      exportSettings.LR_size_doConstrain = true
+      exportSettings.LR_size_resizeType = "longEdge"
+      exportSettings.LR_size_maxWidth = longEdge
+      exportSettings.LR_size_maxHeight = longEdge
+      exportSettings.LR_size_units = "pixels"
+    end
 
     local exportSession = LrExportSession({
       photosToExport = { photo },
@@ -999,48 +1033,33 @@ local function generateComposite(session, quality, method, imagePath, alphaPath,
   local key = responseCacheKey(session, method, width, height) .. "-s"
     .. tostring(sensitivity) .. "-o" .. tostring(opacityPercent)
   key = key .. "-d" .. qualityKey(session.displayWidth, session.displayHeight)
-  local colors = WIN_ENV and { color } or OVERLAY_COLOR_NAMES
   local compositePaths = session.composites[key] or {}
   session.composites[key] = compositePaths
-  local valid = true
-  for _, name in ipairs(colors) do
-    if not compositePaths[name] or not LrFileUtils.exists(compositePaths[name]) then
-      valid = false
-      break
-    end
+  if compositePaths[color] and LrFileUtils.exists(compositePaths[color]) then
+    return compositePaths
   end
-  if valid then return compositePaths end
 
   alphaPath = displayAsset(session, alphaPath, width, height)
   if session.closing then return end
-  local arguments = { "composite", imagePath, alphaPath, quality, opacityPercent / 100 }
+  local outputPath = LrPathUtils.child(session.tempPath,
+    "focusmask-" .. session.id .. "-composite-" .. LrUUID.generateUUID()
+      .. "-" .. string.lower(color) .. ".png")
+  addSessionResource(session, outputPath)
+  local arguments = { "composite", imagePath, alphaPath, quality, opacityPercent / 100,
+    color, outputPath }
   width, height = session.displayWidth, session.displayHeight
-  if WIN_ENV then
-    arguments[#arguments + 1] = color
-  end
-  local outputPaths = {}
-  for _, name in ipairs(colors) do
-    local suffix = LrUUID.generateUUID()
-    local outputPath = LrPathUtils.child(session.tempPath,
-      "focusmask-" .. session.id .. "-composite-" .. suffix .. "-" .. string.lower(name) .. ".png")
-    outputPaths[#outputPaths + 1] = outputPath
-    arguments[#arguments + 1] = outputPath
-    addSessionResource(session, outputPath)
-  end
-
   local ok, output = LrTasks.pcall(runOpenCvProcessor, session,
-    arguments, outputPaths, colorChange and "display" or "color compositing")
+    arguments, { outputPath }, colorChange and "display" or "color compositing")
   if not ok then
-    for _, path in ipairs(outputPaths) do cleanupTrackedResource(session, path) end
+    cleanupTrackedResource(session, outputPath)
     error(tostring(output))
   end
-  for i, name in ipairs(colors) do compositePaths[name] = outputPaths[i] end
+  compositePaths[color] = outputPath
   local metrics = processorMetrics(output)
   Log.logDebug("FocusMask", string.format(
-    "Composite variants method=%s quality=%s dimensions=%dx%d sensitivity=%d opacity=%d%% colors=%d image_load=%s compositing=%s png_output_total=%s",
+    "Composite variants method=%s quality=%s dimensions=%dx%d sensitivity=%d opacity=%d%% colors=1 image_load=%s compositing=%s png_output_total=%s",
     method, quality, width, height, sensitivity,
     opacityPercent,
-    #colors,
     processorDuration(metrics.image_load_seconds), processorDuration(metrics.compositing_seconds),
     processorDuration(metrics.png_output_seconds)))
   return compositePaths
@@ -1080,6 +1099,259 @@ end
 local function metadata(photo, key)
   local ok, value = LrTasks.pcall(function() return photo:getFormattedMetadata(key) end)
   if ok and type(value) == "string" and value ~= "" then return value end
+end
+
+-- FB-007. The Viewer owns these files across dialog iterations. The per-render
+-- session still owns all intermediates. List order is oldest to newest.
+local maxPhotos, maxBytes = 16, 64 * 1024 * 1024
+
+local function sameState(a, b)
+  if type(a) ~= "table" then return a == b end
+  if type(b) ~= "table" then return false end
+  for k, v in pairs(a) do if not sameState(v, b[k]) then return false end end
+  for k in pairs(b) do if a[k] == nil then return false end end
+  return true
+end
+
+local function snapshot(value, depth)
+  local kind = type(value)
+  if kind ~= "table" then
+    assert(kind == "number" or kind == "string" or kind == "boolean", "Unsupported Develop value")
+    return value
+  end
+  assert(depth < 64, "Invalid Develop nesting")
+  local result = {}
+  for k, v in pairs(value) do
+    assert(type(k) == "string" or type(k) == "number", "Unsupported Develop key")
+    result[k] = snapshot(v, depth + 1)
+  end
+  return result
+end
+
+local function photoState(photo)
+  local path = assert(photo:getRawMetadata("path"))
+  local file = assert(LrFileUtils.fileAttributes(path))
+  local develop = photo:getDevelopSettings()
+  assert(type(develop) == "table" and next(develop), "Missing Develop settings")
+  return {
+    id = assert(photo.localIdentifier), path = path, size = assert(file.fileSize),
+    modified = assert(file.fileModificationDate), develop = develop,
+    orientation = assert(photo:getRawMetadata("orientation")),
+    crop = assert(metadata(photo, "croppedDimensions")),
+    edited = assert(photo:getRawMetadata("lastEditTime")),
+  }
+end
+
+local function retire(cache, entry, reason)
+  entry.retired = true
+  if entry.busy then return false end
+  local ok, deleted = LrTasks.pcall(FocusMask.cleanup, entry.path)
+  if not ok or not deleted then
+    Log.logWarn("FB-007", "Cleanup deferred: " .. entry.path)
+    return false -- still occupies its slot and bytes
+  end
+  for i, item in ipairs(cache) do
+    if item == entry then
+      table.remove(cache, i)
+      cache.bytes = cache.bytes - entry.bytes
+      Log.logInfo("FB-007", string.format("%s id=%s count=%d bytes=%d",
+        reason, tostring(entry.state.id), #cache, cache.bytes))
+      break
+    end
+  end
+  return true
+end
+
+function FocusMask.newViewerCache(context)
+  local cache = { bytes = 0 }
+  context:addCleanupHandler(function()
+    cache.closed, cache.current = true, nil
+    for i = #cache, 1, -1 do retire(cache, cache[i], "close") end
+  end)
+  return cache
+end
+
+local function pngSize(path)
+  if not LrFileUtils.exists(path) then return end
+  local size = assert(LrFileUtils.fileAttributes(path)).fileSize
+  if type(size) ~= "number" or not (size > 0) then return end
+  local file = io.open(path, "rb")
+  if not file then return end
+  local header = file:read(8)
+  file:close()
+  if header == "\137PNG\r\n\26\n" then return size end
+end
+
+local function lookup(request, photo, timing, recipe)
+  local cache = request.cache
+  if cache.closed or not request.current() then
+    request.stale = true
+    return "superseded"
+  end
+  local state = photoState(photo)
+  local reason = "new"
+  for _, entry in ipairs(cache) do
+    if entry.state.id == state.id then
+      if entry.busy then return "busy" end
+      if entry.retired or not sameState(entry.state, state) then
+        retire(cache, entry, "invalid")
+        reason = "invalid"
+      elseif entry.recipe ~= recipe then
+        reason = "variant"
+      elseif pngSize(entry.path) ~= entry.bytes then
+        retire(cache, entry, "missing")
+        reason = "missing"
+      else
+        timing.width, timing.height = entry.width, entry.height
+        timing.export, timing.analysis, timing.mask, timing.composite = 0, 0, 0, 0
+        timing.request, timing.entry = request, entry
+        entry.busy = true
+        return "hit"
+      end
+      break
+    end
+  end
+  timing.pending = { state = snapshot(state, 0), recipe = recipe }
+  timing.request = request
+  return reason
+end
+
+local function admit(cache, entry, timing)
+  local bytes = pngSize(timing.png)
+  if not bytes or bytes > maxBytes then return end
+  for _, old in ipairs(cache) do
+    if old.state.id == entry.state.id then
+      if old.busy or not retire(cache, old, "replace") then return end
+      break
+    end
+  end
+  while #cache >= maxPhotos or cache.bytes + bytes > maxBytes do
+    local victim
+    for _, old in ipairs(cache) do
+      if not old.busy then victim = old; break end
+    end
+    if not victim or not retire(cache, victim, "evict") then return end
+  end
+  if cache.closed then return end
+  entry.path, entry.bytes = timing.png, bytes
+  entry.width, entry.height = timing.width, timing.height
+  cache[#cache + 1] = entry
+  cache.bytes = cache.bytes + bytes
+  timing.retained = true
+  Log.logInfo("FB-007", string.format("store id=%s count=%d bytes=%d",
+    tostring(entry.state.id), #cache, cache.bytes))
+end
+
+-- Called after ImageMagick validation, or on abort. Never pass a borrowed
+-- path to per-image cleanup, even when validation or eviction fails.
+function FocusMask.finishIntegratedImage(timing, photo)
+  local request, entry = timing.request, timing.entry
+  if not request then return true end
+  local cache = request.cache
+  local ok, valid = LrTasks.pcall(function()
+    if not photo or cache.closed or not request.current() then return false end
+    local state = photoState(photo)
+    return not cache.closed and request.current()
+      and sameState((entry or timing.pending).state, state)
+  end)
+  if photo and ok and not valid then request.stale = true end
+  if entry then
+    entry.busy = false
+    if not ok or not valid or entry.retired then
+      retire(cache, entry, "discard")
+      return false
+    end
+    for i, old in ipairs(cache) do
+      if old == entry then table.remove(cache, i); cache[#cache + 1] = entry; break end
+    end
+  elseif ok and valid then
+    local stored, err = LrTasks.pcall(admit, cache, timing.pending, timing)
+    if not stored then Log.logWarn("FB-007", "Admission failed: " .. tostring(err)) end
+  elseif ok and photo then
+    return false
+  else
+    Log.logDebug("FB-007", "Uncached render: " .. tostring(valid))
+  end
+  return true
+end
+
+
+-- Integrated Focus Mask. Only the completed PNG passes to the viewer.
+function FocusMask.createIntegratedImage(photo, timing, maskColor, request)
+  local session = createSession(photo)
+  local ok, result = LrTasks.pcall(function()
+    local available, reason = PlatformUtils.getFocusMaskAvailability()
+    if not available then error(reason or "Focus Mask processor unavailable") end
+    local prefs = LrPrefs.prefsForPlugin(nil)
+    local defaults = configuredDialogDefaults(prefs)
+    local color = colorFromPreference(maskColor) or defaults.color
+    resolveDisplay(session, prefs.focusMaskDisplay,
+      prefs.secondScreenMode and prefs.photoViewAspectRatio or 0)
+    local w, h = require("Utils").parseDimens(metadata(photo, "croppedDimensions") or "")
+    if not w or not h or w < 1 or h < 1 then error("Invalid cropped dimensions") end
+    session.sourceWidth, session.sourceHeight = w, h
+    setAnalysisSize(session)
+
+    local quality, method = "Normal", "Laplacian"
+    if request then
+      local recipe = table.concat({ quality, method,
+        math.max(session.normalWidth, session.normalHeight), defaults.sensitivity,
+        defaults.opacity, color }, "|")
+      local started = clock()
+      local checked, reason = LrTasks.pcall(lookup, request, photo, timing, recipe)
+      if not checked then
+        Log.logWarn("FB-007", "Validation bypass: " .. tostring(reason))
+        for _, entry in ipairs(request.cache) do
+          if not entry.busy and entry.state.id == photo.localIdentifier then
+            retire(request.cache, entry, "unverified")
+            break
+          end
+        end
+      end
+      Log.logInfo("FB-007", string.format("%s id=%s reason=%s lookup=%.3fs",
+        timing.entry and "hit" or "miss", tostring(photo.localIdentifier),
+        checked and reason or "unverified", clock() - started))
+      if request.stale then return nil end
+      if timing.entry then
+        Log.logDebug("FB-007", "Skipped export, analysis, mask and composite")
+        return timing.entry.path
+      end
+    end
+
+    -- Let Lightroom paint the bezel before the synchronous viewer export.
+    local shown, reason = LrTasks.pcall(LrDialogs.showBezel, "Generating Focus Mask…", 5)
+    if shown then
+      LrTasks.yield()
+    else
+      Log.logWarn("FB-005", "Unable to show bezel: " .. tostring(reason))
+    end
+    local start = clock()
+    local path, width, height, err = FocusMask.exportPhoto(photo, session,
+      math.max(session.normalWidth, session.normalHeight))
+    timing.export = clock() - start
+    if not path then error(err or "Focus Mask export failed") end
+    if not width or not height or width < 1 or height < 1 then error("Invalid JPEG dimensions") end
+    -- Use Lightroom's actual rounding for both analysis and compositing.
+    session.displayWidth, session.displayHeight = width, height
+    timing.width, timing.height = width, height
+    start = clock()
+    local response = analyzeQuality(session, quality, method, path, width, height)
+    timing.analysis = clock() - start
+    start = clock()
+    local alpha = generateMask(session, quality, method, response, width, height, defaults.sensitivity)
+    timing.mask = clock() - start
+    start = clock()
+    local composites = generateComposite(session, quality, method, path, alpha, width, height,
+      defaults.sensitivity, defaults.opacity, color)
+    timing.composite = clock() - start
+    local png = assert(composites[color], "Missing Focus Mask composite")
+    removeSessionResource(session, png)
+    return png
+  end)
+  local cleaned, reason = cleanupSession(session)
+  if not cleaned then Log.logWarn("FB-005", reason) end
+  if not ok then error("Focus Mask: " .. tostring(result)) end
+  return result
 end
 
 local function predictViewport(session, viewerWidth, viewerHeight)
@@ -1146,11 +1418,14 @@ end
   Export one full-resolution source, show Standard/High/Max views derived from
   that source, and clean every session file after the floating window closes.
 ------------------------------------------------------------------------------]]
-function FocusMask.showDialog(photo, markerInputs, viewerWidth, viewerHeight, captureInfo)
+function FocusMask.showDialog(photo, markerInputs, viewerWidth, viewerHeight, captureInfo, maskState)
   if not photo then
     return false, "A Lightroom photo object is required"
   end
 
+  -- Keep the dialog callbacks below Lua 5.1's limit of 60 upvalues.
+  local viewer = { width = viewerWidth, height = viewerHeight, capture = captureInfo,
+    markers = markerInputs, maskState = maskState }
   local startedAt = clock()
   local session
   local dialogOk, dialogError = LrTasks.pcall(function()
@@ -1158,8 +1433,10 @@ function FocusMask.showDialog(photo, markerInputs, viewerWidth, viewerHeight, ca
     local configuredDefaults = configuredDialogDefaults(pluginPrefs)
     local dialogSettings = initialDialogSettings(pluginPrefs, configuredDefaults)
     LrFunctionContext.callWithContext("FocusMask", function(context)
+      local maskState = viewer.maskState or FocusMask.newColorState(context, pluginPrefs)
+      local captureInfo = viewer.capture
       session = createSession(photo)
-      session.markerInputs = markerInputs
+      session.markerInputs = viewer.markers
       context:addCleanupHandler(function() requestClose(session) end)
       local initialQuality = dialogSettings.quality
       session.size = pluginPrefs.focusMaskWindowSize or maxSize
@@ -1168,7 +1445,7 @@ function FocusMask.showDialog(photo, markerInputs, viewerWidth, viewerHeight, ca
       end
       resolveDisplay(session, pluginPrefs.focusMaskDisplay,
         pluginPrefs.secondScreenMode and pluginPrefs.photoViewAspectRatio or 0)
-      predictViewport(session, viewerWidth, viewerHeight)
+      predictViewport(session, viewer.width, viewer.height)
       local name = metadata(photo, "fileName") or "Photograph"
       local copy = metadata(photo, "copyName")
       local photoLabel = name .. (copy and (" (" .. copy .. ")") or "")
@@ -1180,7 +1457,7 @@ function FocusMask.showDialog(photo, markerInputs, viewerWidth, viewerHeight, ca
       properties.qualityEnabled = false
       properties.method = "Laplacian"
       properties.methodEnabled = false
-      properties.color = dialogSettings.color
+      properties.color = colorFromPreference(maskState.color) or "Green"
       properties.colorEnabled = false
       properties.opacityStep = opacityStepFromPercent(dialogSettings.opacity)
       properties.opacityEnabled = false
@@ -1215,7 +1492,7 @@ function FocusMask.showDialog(photo, markerInputs, viewerWidth, viewerHeight, ca
       -- actual values separately from this window's last valid user choices.
       local observed, intended = {}, {}
       local function captureControls()
-        for _, key in ipairs { "quality", "sensitivity", "color", "opacityStep", "showFocusPoints" } do
+        for _, key in ipairs { "quality", "sensitivity", "opacityStep", "showFocusPoints" } do
           observed[key] = properties[key]
           intended[key] = properties[key]
         end
@@ -1323,7 +1600,7 @@ function FocusMask.showDialog(photo, markerInputs, viewerWidth, viewerHeight, ca
       local function refreshDisplayedImage(initializeMarkers, continuation)
         if session.closing then return end
         local variants, color = properties.compositePaths, properties.color
-        if WIN_ENV and properties.showMask and variants
+        if properties.showMask and variants
             and (not variants[color] or not LrFileUtils.exists(variants[color])) then
           -- A palette belongs to one analysis, sensitivity and opacity.
           -- Only publish if this palette and color are still selected.
@@ -1425,6 +1702,19 @@ function FocusMask.showDialog(photo, markerInputs, viewerWidth, viewerHeight, ca
         end, initializeMarkers)
       end
 
+      -- The popup writes the shared working color directly. Keep only the processor's
+      -- palette key here and reconcile edits made during an in-flight operation.
+      local function syncColor()
+        if session.closing or properties.busy or properties.loading or resetting then return end
+        local color = colorFromPreference(maskState.color) or "Green"
+        if color == properties.color then return end
+        properties.color = color
+        properties.compositePath = properties.compositePaths and properties.compositePaths[color] or nil
+        refreshDisplayedImage()
+      end
+      maskState:addObserver("color", syncColor)
+      context:addCleanupHandler(function() maskState:removeObserver("color", syncColor) end)
+
       local function updateEnabled(enabled)
         trace("controls enabled=" .. tostring(enabled) .. " begin")
         properties.qualityEnabled = enabled
@@ -1433,6 +1723,7 @@ function FocusMask.showDialog(photo, markerInputs, viewerWidth, viewerHeight, ca
         trace("slider states unchanged")
         properties.resetEnabled = enabled
         properties.busy = not enabled
+        if enabled and properties.ready then syncColor() end
         trace("controls complete")
       end
 
@@ -1645,15 +1936,6 @@ function FocusMask.showDialog(photo, markerInputs, viewerWidth, viewerHeight, ca
         end
         refreshDisplayedImage()
       end)
-      properties:addObserver("color", function()
-        if session.closing or properties.loading or resetting then return end
-        local color = colorFromPreference(properties.color)
-        if color then acceptAdjustment("color", color) end
-        if properties.compositePaths then
-          properties.compositePath = properties.compositePaths[properties.color]
-        end
-        refreshDisplayedImage()
-      end)
       properties:addObserver("opacityStep", function()
         if session.closing or properties.loading or resetting then return end
         local step = tonumber(properties.opacityStep)
@@ -1672,9 +1954,11 @@ function FocusMask.showDialog(photo, markerInputs, viewerWidth, viewerHeight, ca
         properties.quality = configuredDefaults.quality
         properties.sensitivity = configuredDefaults.sensitivity
         properties.opacityStep = opacityStepFromPercent(configuredDefaults.opacity)
-        properties.color = configuredDefaults.color
+        properties.color = colorFromPreference(pluginPrefs.focusMaskColor) or "Green"
+        maskState.color = string.lower(properties.color)
+        pluginPrefs.focusMaskRetainedColor = nil
         properties.showMask = true
-        properties.showFocusPoints = false
+        properties.showFocusPoints = FocusPointPrefs.focusMaskShowFocusPoints
         captureControls()
         resetting = false
         retainDialogSettings(pluginPrefs, intended)
@@ -1757,6 +2041,7 @@ function FocusMask.showDialog(photo, markerInputs, viewerWidth, viewerHeight, ca
             end
           end)
         end
+        properties.color = colorFromPreference(maskState.color) or "Green"
         local _, _, _, mask, composites = getQualityMask(session, displayedQuality,
           displayedMethod, displayedSensitivity, displayedOpacity, properties.color, stage)
         if session.closing then return end
@@ -1871,8 +2156,13 @@ function FocusMask.showDialog(photo, markerInputs, viewerWidth, viewerHeight, ca
           updateEnabled(true)
           properties.ready = true
           properties.showFocusPointsEnabled = session.markerGeometryAvailable
-          if selectedSize() ~= index or not settled() then dialog.retry = true; return end
+          if selectedSize() ~= index or not settled() then
+            syncColor()
+            dialog.retry = true
+            return
+          end
           if not ok then
+            syncColor()
             properties.size = session.size
             properties.sizeLabel = FocusPointPrefs.focusMaskSize(session.size).name
             notice("Window resize failed: " .. tostring(target))
@@ -1911,8 +2201,9 @@ function FocusMask.showDialog(photo, markerInputs, viewerWidth, viewerHeight, ca
 
       local function buildContents(dialog)
         local f = LrView.osFactory()
+        local uiFactor = WIN_ENV and FocusPointPrefs.uiScaleFactor or 1.0
         local imageView = f:picture {
-          width = session.pictureWidth, height = session.pictureHeight,
+          width  = session.pictureWidth  / uiFactor, height = session.pictureHeight / uiFactor,
           value = LrView.bind { key = "displayPath", object = properties },
           place_horizontal = 0.5, place_vertical = 0.5,
         }
@@ -1965,10 +2256,12 @@ function FocusMask.showDialog(photo, markerInputs, viewerWidth, viewerHeight, ca
             width = 190,
           },
         }
-        local compact = session.imageAreaWidth < 1000
+        local compact = session.imageAreaWidth / uiFactor < 1000
         local menuLabelWidth = compact and LrView.share("maskMenuLabel") or nil
         local menuWidth = compact and LrView.share("maskMenu") or nil
         local sliderLabelWidth = compact and LrView.share("maskSliderLabel") or nil
+        local offsets = FocusPointPrefs.getControlOffsets()
+
         local qualityControl = f:row {
           place_vertical = 0.5,
           fill_horizontal = 0,
@@ -1981,18 +2274,22 @@ function FocusMask.showDialog(photo, markerInputs, viewerWidth, viewerHeight, ca
             tooltip = "Select the resolution used to generate the Focus Mask.\nHigher quality provides more detail but requires more processing time.",
             fill_horizontal = 0,
           },
-          f:popup_menu {
-            width = menuWidth,
+          f:column {
             place_vertical = 0.5,
-            fill_horizontal = 0,
-            bind_to_object = properties,
-            tooltip = "Select the resolution used to generate the Focus Mask.\nHigher quality provides more detail but requires more processing time.",
-            value = LrView.bind { key = "quality", object = properties },
-            enabled = LrView.bind { key = "qualityEnabled", object = properties },
-            items = {
-              { title = "Standard", value = "Normal" },
-              { title = "High", value = "High" },
-              { title = "Max", value = "Max" },
+            margin_top = offsets.menu,
+            f:popup_menu {
+              width = menuWidth,
+              place_vertical = 0.5,
+              fill_horizontal = 0,
+              bind_to_object = properties,
+              tooltip = "Select the resolution used to generate the Focus Mask.\nHigher quality provides more detail but requires more processing time.",
+              value = LrView.bind { key = "quality", object = properties },
+              enabled = LrView.bind { key = "qualityEnabled", object = properties },
+              items = {
+                { title = "Standard" .. NBSP .. NBSP, value = "Normal" },  -- prevent cut off when using a scale100 font on 4K monitors
+                { title = "High", value = "High" },
+                { title = "Max", value = "Max" },
+              },
             },
           },
         }
@@ -2008,18 +2305,22 @@ function FocusMask.showDialog(photo, markerInputs, viewerWidth, viewerHeight, ca
             tooltip = "Adjust how much image detail is highlighted.\nHigher values include more areas; lower values highlight only stronger sharpness responses.",
             fill_horizontal = 0,
           },
-          f:slider {
+          f:column {
             place_vertical = 0.5,
-            fill_horizontal = 0,
-            bind_to_object = properties,
-            tooltip = "Adjust how much image detail is highlighted.\nHigher values include more areas; lower values highlight only stronger sharpness responses.",
-            value = LrView.bind { key = "sensitivity", object = properties },
-            min = LAP_SENSITIVITY_MIN,
-            max = LAP_SENSITIVITY_MAX,
-            integral = true,
-            width = 100,
-            enabled = LrView.bind {
-              key = "sensitivityEnabled", object = properties,
+            margin_top = offsets.slider,
+            f:slider {
+              place_vertical = 0.5,
+              fill_horizontal = 0,
+              bind_to_object = properties,
+              tooltip = "Adjust how much image detail is highlighted.\nHigher values include more areas; lower values highlight only stronger sharpness responses.",
+              value = LrView.bind { key = "sensitivity", object = properties },
+              min = LAP_SENSITIVITY_MIN,
+              max = LAP_SENSITIVITY_MAX,
+              integral = true,
+              width = 100,
+              enabled = LrView.bind {
+                key = "sensitivityEnabled", object = properties,
+              },
             },
           },
           f:static_text {
@@ -2047,7 +2348,7 @@ function FocusMask.showDialog(photo, markerInputs, viewerWidth, viewerHeight, ca
         }
         local showFocusPointsControl = f:checkbox {
           place_vertical = 0.5,
-          title = "Show Focus Points",
+          title = "Show Focus Points" .. NBSP,
           tooltip = LrView.bind {
             key = "showFocusPointsTooltip", object = properties,
           },
@@ -2070,21 +2371,18 @@ function FocusMask.showDialog(photo, markerInputs, viewerWidth, viewerHeight, ca
             tooltip = "Select the color used for the Focus Mask overlay.",
             fill_horizontal = 0,
           },
-          f:popup_menu {
-            width = menuWidth,
+          f:column {
             place_vertical = 0.5,
-            fill_horizontal = 0,
-            bind_to_object = properties,
-            tooltip = "Select the color used for the Focus Mask overlay.",
-            value = LrView.bind { key = "color", object = properties },
-            enabled = LrView.bind { key = "colorEnabled", object = properties },
-            items = {
-              { title = "Green", value = "Green" },
-              { title = "Red", value = "Red" },
-              { title = "Yellow", value = "Yellow" },
-              { title = "Cyan", value = "Cyan" },
-              { title = "Magenta", value = "Magenta" },
-              { title = "White", value = "White" },
+            margin_top = offsets.menu,
+            f:popup_menu {
+              width = menuWidth,
+              place_vertical = 0.5,
+              fill_horizontal = 0,
+              bind_to_object = properties,
+              tooltip = "Select the color used for the Focus Mask overlay.",
+              value = LrView.bind { key = "color", object = maskState },
+              enabled = LrView.bind { key = "colorEnabled", object = properties },
+              items = FocusPointPrefs.maskColorItems(),
             },
           },
         }
@@ -2100,18 +2398,22 @@ function FocusMask.showDialog(photo, markerInputs, viewerWidth, viewerHeight, ca
             tooltip = "Adjust the opacity of the Focus Mask overlay.\nHigher values make the highlighted areas more pronounced.",
             fill_horizontal = 0,
           },
-          f:slider {
+          f:column {
             place_vertical = 0.5,
-            fill_horizontal = 0,
-            bind_to_object = properties,
-            tooltip = "Adjust the transparency of the Focus Mask overlay.",
-            value = LrView.bind { key = "opacityStep", object = properties },
-            min = 0,
-            max = (MASK_OPACITY_MAX_PERCENT - MASK_OPACITY_MIN_PERCENT)
-              / MASK_OPACITY_STEP_PERCENT,
-            integral = true,
-            width = 100,
-            enabled = LrView.bind { key = "opacityEnabled", object = properties },
+            margin_top = offsets.slider,
+            f:slider {
+              place_vertical = 0.5,
+              fill_horizontal = 0,
+              bind_to_object = properties,
+              tooltip = "Adjust the transparency of the Focus Mask overlay.",
+              value = LrView.bind { key = "opacityStep", object = properties },
+              min = 0,
+              max = (MASK_OPACITY_MAX_PERCENT - MASK_OPACITY_MIN_PERCENT)
+                / MASK_OPACITY_STEP_PERCENT,
+              integral = true,
+              width = 100,
+              enabled = LrView.bind { key = "opacityEnabled", object = properties },
+            },
           },
           f:static_text {
             place_vertical = 0.5,
@@ -2148,8 +2450,10 @@ function FocusMask.showDialog(photo, markerInputs, viewerWidth, viewerHeight, ca
           min = 1, max = maxSize,
           label = LrView.bind { key = "sizeLabel", object = properties },
           buttonsEnabled = LrView.bind { key = "ready", object = properties },
+          minusButtonTooltip = "Decrease window size",
+          plusButtonTooltip  = "Increase window size",
+          sliderTooltip = "Drag to select a window size. Analysis resolution stays the same.",
           sliderEnabled = LrView.bind { key = "sensitivityEnabled", object = properties },
-          tooltip = "Drag to select a window size. Analysis resolution stays the same.",
           onStep = function(delta)
             if properties.ready and not session.closing then
               dialog.stepSize = math.max(1, math.min(maxSize, selectedSize() + delta))
@@ -2208,7 +2512,7 @@ function FocusMask.showDialog(photo, markerInputs, viewerWidth, viewerHeight, ca
         end
         local imageArea = f:view {
           fill_horizontal = 0, fill_vertical = 0, place_horizontal = 0.5, place_vertical = 0.5,
-          width = session.imageAreaWidth, height = session.imageAreaHeight,
+          width  = session.imageAreaWidth  / uiFactor, height = session.imageAreaHeight / uiFactor,
           margin = 0, place = "overlapping",
           WIN_ENV and progress or imageView,
           errorNotice,
@@ -2273,6 +2577,7 @@ function FocusMask.showDialog(photo, markerInputs, viewerWidth, viewerHeight, ca
           properties.compositePaths = replacement.variants
           properties.compositePath = replacement.variants[properties.color]
           properties.displayPath = replacement.path
+          syncColor()
         end
       until session.closing or not replacement
       requestClose(session)

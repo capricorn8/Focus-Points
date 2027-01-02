@@ -28,26 +28,28 @@ local FocusPointPrefs = {}
 -- WIN_ENV = false -- for testing purposes only !!
 
 -- Imported LR namespaces
-local LrApplication   = import  'LrApplication'
-local LrColor         = import  'LrColor'
-local LrDialogs       = import  'LrDialogs'
-local LrFileUtils     = import  'LrFileUtils'
-local LrFunctionContext = import 'LrFunctionContext'
-local LrHttp          = import  'LrHttp'
-local LrPrefs         = import  'LrPrefs'
-local LrShell         = import  'LrShell'
-local LrSystemInfo    = import  'LrSystemInfo'
-local LrTasks         = import  'LrTasks'
-local LrView          = import  'LrView'
+local LrApplication     = import  'LrApplication'
+local LrColor           = import  'LrColor'
+local LrDialogs         = import  'LrDialogs'
+local LrFileUtils       = import  'LrFileUtils'
+local LrFunctionContext = import  'LrFunctionContext'
+local LrHttp            = import  'LrHttp'
+local LrPathUtils       = import  'LrPathUtils'
+local LrPrefs           = import  'LrPrefs'
+local LrShell           = import  'LrShell'
+local LrSystemInfo      = import  'LrSystemInfo'
+local LrTasks           = import  'LrTasks'
+local LrView            = import  'LrView'
 
 -- Required Lua definitions
-local Info            = require 'Info'
-local KeyboardLayout  = require 'KeyboardLayout'
-local Log             = require 'Log'
-local PlatformUtils   = require 'PlatformUtils'
-local Utils           = require 'Utils'
+local Info              = require 'Info'
+local KeyboardLayout    = require 'KeyboardLayout'
+local Log               = require 'Log'
+local PlatformUtils     = require 'PlatformUtils'
+local Utils             = require 'Utils'
 
 -- Important plugin definitions and settings -----------------------------------
+
 local PLUGIN_WINDOW_DISPLAY_AUTO = 0
 local PLUGIN_WINDOW_SIZE_DEFAULT = 5
 
@@ -73,6 +75,10 @@ function FocusPointPrefs.focusMaskSize(index)
   return WINDOW_SIZES[index]
 end
 
+-- Lightroom Interface Font size preference and scaling factor
+FocusPointPrefs.uiFontSize    = "medium"
+FocusPointPrefs.uiScaleFactor = 1.0
+
 -- Scaling values for size of 'pixel focus' box, relative to focus point window size
 FocusPointPrefs.focusBoxSize = { 0, 0.04, 0.1 }
 
@@ -89,14 +95,24 @@ FocusPointPrefs.kbdInputRegular    = 2
 
 -- Settings for photo view base image display
 FocusPointPrefs.displayModePreview = 1
-FocusPointPrefs.displayModeExport  = 2
+FocusPointPrefs.displayModeMask    = 2  -- Reuse the saved Export mode value.
 FocusPointPrefs.displayModeDirect  = 3
 FocusPointPrefs.displayModeFallback= 4
-FocusPointPrefs.displayModeName    = {"Preview", "Export", "Direct", "Export (fallback)" }
+FocusPointPrefs.displayModeName    = {"Preview", "Mask", "Direct", "Export (fallback)" }
 
 -- Second Screen sub-modes
 FocusPointPrefs.secondScreenBehaviorFollow      = "Follow"
 FocusPointPrefs.secondScreenBehaviorInteractive = "Interactive"
+
+-- All three menus use the same lowercase color identifiers.
+FocusPointPrefs.maskColors = { "Green", "Red", "Yellow", "Cyan", "Magenta", "White" }
+function FocusPointPrefs.maskColorItems()
+  local items = {}
+  for i, name in ipairs(FocusPointPrefs.maskColors) do
+    items[i] = { title = name, value = string.lower(name) }
+  end
+  return items
+end
 
 -- Focus Mask quality
 FocusPointPrefs.focusMaskQualityStandard = 0
@@ -115,6 +131,39 @@ function FocusPointPrefs.validFocusMaskOpacity(value)
     return percent
   end
 end
+
+local controlOffsets = {
+  windows = {
+    medium   = { menu = 1, slider = 5 }, -- Small,   tuned for QHD monitors
+    large    = { menu = 1, slider = 5 }, -- Medium,  tuned for QHD monitors
+    scale100 = { menu = 1, slider = 5 }, -- same as 'medium' and 'large' entries
+    scale150 = { menu = 3, slider = 4 }, -- Large,   tuned for 4K monitor (different fror QHD!)
+    scale200 = { menu = 4, slider = 8 }, -- Larger,  tuned for 4K monitors
+    scale250 = { menu = 5, slider = 10}, -- Largest, tuned for 4K monitors
+  },
+
+  mac = {
+    default = { menu = 0, slider = 0 },
+  },
+}
+
+local defaultOffsets = { menu = 0, slider = 0 }
+
+function FocusPointPrefs.getControlOffsets()
+  if WIN_ENV then
+    return controlOffsets.windows[FocusPointPrefs.uiFontSize]
+        or defaultOffsets
+  else
+    return controlOffsets.mac.default
+  end
+end
+
+
+-- Factory default for 'Show Focus Points' in Focus Mask dialog
+FocusPointPrefs.focusMaskShowFocusPoints = true
+
+-- Compensation of Windows Display Scaling not required for recent LrC versions, maybe LR5/6 ?
+FocusPointPrefs.enableLegacyDisplayScaling = false
 
 
 -- Definitions to handle Update mechanism
@@ -178,7 +227,7 @@ FocusPointPrefs.urlKofi             = "https://ko-fi.com/focuspoints"
 -- Keyboard shortcut definitions
 FocusPointPrefs.kbdShortcutsDirectMode         = "dD"
 FocusPointPrefs.kbdShortcutsPreviewImage       = "vV"
-FocusPointPrefs.kbdShortcutsExportImage        = "eE"
+FocusPointPrefs.kbdShortcutsMaskMode           = "mM"
 FocusPointPrefs.kbdShortcutsSizeDown           = "<"
 FocusPointPrefs.kbdShortcutsSizeUp             = ">"
 FocusPointPrefs.kbdShortcutsPrev               = "-"
@@ -191,9 +240,9 @@ FocusPointPrefs.kbdShortcutsUnflagNext         = "U"
 FocusPointPrefs.kbdShortcutsRejectNext         = "X"
 FocusPointPrefs.kbdShortcutsStraighten         = "sS"
 FocusPointPrefs.kbdShortcutsStraightenReset    = "rR"
-FocusPointPrefs.kbdShortcutsFocusMask          = "mM"
+FocusPointPrefs.kbdShortcutsFocusMask          = "fF"
 FocusPointPrefs.kbdShortcutsCheckLog           = "lL"
-FocusPointPrefs.kbdShortcutsHelpOnFocusResults = "?fF"
+FocusPointPrefs.kbdShortcutsHelpOnFocusResults = "?"
 FocusPointPrefs.kbdShortcutsHelpOnShortcuts    = "kK"
 FocusPointPrefs.kbdShortcutsHelpFAQ            = "hH"
 FocusPointPrefs.kbdShortcutsUserManual         = ""
@@ -233,48 +282,47 @@ LrPrefs.prefsForPlugin(nil):addObserver("focusMaskRetainDialogChanges",
 ------------------------------------------------------------------------------]]
 function FocusPointPrefs.InitializePrefs(prefs)
   -- Set any undefined properties to their default values
-  if not prefs.screenScaling                    then prefs.screenScaling                = 0 end
-  if not prefs.pluginWindowSize                 then prefs.pluginWindowSize             = PLUGIN_WINDOW_SIZE_DEFAULT end
-  if not prefs.pluginWindowDisplay              then prefs.pluginWindowDisplay          = PLUGIN_WINDOW_DISPLAY_AUTO end
-  if     prefs.secondScreenMode          == nil then prefs.secondScreenMode             = true      end
-  if not prefs.secondScreenBehavior             then prefs.secondScreenBehavior         = FocusPointPrefs.secondScreenBehaviorInteractive end
-  if not prefs.photoViewAspectRatio             then prefs.photoViewAspectRatio         = 0         end
-  if     prefs.truncateLongText          == nil then prefs.truncateLongText             = true      end
-  if not prefs.truncateLimit                    then prefs.truncateLimit                = 32        end
-  if     prefs.hideKofiControl           == nil then prefs.hideKofiControl              = false     end
-  if not prefs.focusBoxSize                     then prefs.focusBoxSize                 = FocusPointPrefs.focusBoxSize[FocusPointPrefs.initfocusBoxSize] end
-  if not prefs.focusBoxColor                    then prefs.focusBoxColor                = "red"     end
-  if not prefs.selectedAfPointColor             then prefs.selectedAfPointColor         = "white"   end
-  if not prefs.inactiveAfPointColor             then prefs.inactiveAfPointColor         = "grey"    end
-  if not prefs.faceSubjectColor                 then prefs.faceSubjectColor             = "yellow"  end
-  if     prefs.straightenControls        == nil then prefs.straightenControls           = true      end
-  if     prefs.taggingControls           == nil then prefs.taggingControls              = true      end
-  if     prefs.keyboardLayout            == nil then prefs.keyboardLayout               = KeyboardLayout.notInitialized end
-  if not prefs.loggingLevel                     then prefs.loggingLevel                 = "AUTO"    end
-  if     prefs.overwriteCropAngle        == nil then prefs.overwriteCropAngle           = false     end
-  if     prefs.overwriteCropAngleWarning == nil then prefs.overwriteCropAngleWarning    = false     end
-  if     prefs.overwriteTransform        == nil then prefs.overwriteTransform           = false     end
-  if     prefs.overwriteTransformWarning == nil then prefs.overwriteTransformWarning    = false     end
-  if     prefs.straightenLimits          == nil then prefs.straightenLimits             = false     end
-  if not prefs.straightenLimitLow               then prefs.straightenLimitLow           = -0        end
-  if not prefs.straightenLimitHigh              then prefs.straightenLimitHigh          =  45       end
-  if not prefs.straightenSummaryCondition       then prefs.straightenSummaryCondition   = "SKIPPED" end
-  if     prefs.straightenApplyBias       == nil then prefs.straightenApplyBias          = false     end
-  if not prefs.straightenBias                   then prefs.straightenBias               = 0.0       end
-  if not prefs.focusMaskQuality                 then prefs.focusMaskQuality             = FocusPointPrefs.focusMaskQualityStandard end
-  if not prefs.focusMaskSensitivity             then prefs.focusMaskSensitivity         = 5         end
-  if not prefs.focusMaskColor                   then prefs.focusMaskColor               = "green"   end
-  local opacity = FocusPointPrefs.validFocusMaskOpacity(prefs.focusMaskOpacity) or 40
-  if prefs.focusMaskOpacity ~= opacity then prefs.focusMaskOpacity = opacity end
-  if prefs.focusMaskColor == "blue" then prefs.focusMaskColor = "green" end
-  if prefs.focusMaskRetainDialogChanges == nil then prefs.focusMaskRetainDialogChanges = false end
-  if not prefs.focusMaskRetainDialogChanges then clearRetainedFocusMaskSettings(prefs) end
-  if     prefs.checkForUpdates           == nil then prefs.checkForUpdates              = true      end
-  if     prefs.keyboardInput             == nil then prefs.keyboardInput                = FocusPointPrefs.kbdInputRegular end
-  if     prefs.previewFallback           == nil then prefs.previewFallback              = true      end
-  if not prefs.previewTimeout                   then prefs.previewTimeout               = 0.5       end
-  if     prefs.previewShowProgress       == nil then prefs.previewShowProgress          = true      end
-  if not prefs.previewProgressDelay             then prefs.previewProgressDelay         = 0.5       end
+  if not prefs.screenScaling                       then prefs.screenScaling                = 0 end
+  if not prefs.pluginWindowSize                    then prefs.pluginWindowSize             = PLUGIN_WINDOW_SIZE_DEFAULT end
+  if not prefs.pluginWindowDisplay                 then prefs.pluginWindowDisplay          = PLUGIN_WINDOW_DISPLAY_AUTO end
+  if     prefs.secondScreenMode          == nil    then prefs.secondScreenMode             = true      end
+  if not prefs.secondScreenBehavior                then prefs.secondScreenBehavior         = FocusPointPrefs.secondScreenBehaviorInteractive end
+  if not prefs.photoViewAspectRatio                then prefs.photoViewAspectRatio         = 0         end
+  if     prefs.truncateLongText          == nil    then prefs.truncateLongText             = true      end
+  if not prefs.truncateLimit                       then prefs.truncateLimit                = 32        end
+  if     prefs.hideKofiControl           == nil    then prefs.hideKofiControl              = false     end
+  if not prefs.focusBoxSize                        then prefs.focusBoxSize                 = FocusPointPrefs.focusBoxSize[FocusPointPrefs.initfocusBoxSize] end
+  if not prefs.focusBoxColor                       then prefs.focusBoxColor                = "red"     end
+  if not prefs.selectedAfPointColor                then prefs.selectedAfPointColor         = "white"   end
+  if not prefs.inactiveAfPointColor                then prefs.inactiveAfPointColor         = "grey"    end
+  if not prefs.faceSubjectColor                    then prefs.faceSubjectColor             = "yellow"  end
+  if     prefs.straightenControls        == nil    then prefs.straightenControls           = true      end
+  if     prefs.taggingControls           == nil    then prefs.taggingControls              = true      end
+  if     prefs.keyboardLayout            == nil    then prefs.keyboardLayout               = KeyboardLayout.notInitialized end
+  if not prefs.loggingLevel                        then prefs.loggingLevel                 = "AUTO"    end
+  if     prefs.overwriteCropAngle        == nil    then prefs.overwriteCropAngle           = false     end
+  if     prefs.overwriteCropAngleWarning == nil    then prefs.overwriteCropAngleWarning    = false     end
+  if     prefs.overwriteTransform        == nil    then prefs.overwriteTransform           = false     end
+  if     prefs.overwriteTransformWarning == nil    then prefs.overwriteTransformWarning    = false     end
+  if     prefs.straightenLimits          == nil    then prefs.straightenLimits             = false     end
+  if not prefs.straightenLimitLow                  then prefs.straightenLimitLow           = -0        end
+  if not prefs.straightenLimitHigh                 then prefs.straightenLimitHigh          =  45       end
+  if not prefs.straightenSummaryCondition          then prefs.straightenSummaryCondition   = "SKIPPED" end
+  if     prefs.straightenApplyBias       == nil    then prefs.straightenApplyBias          = false     end
+  if not prefs.straightenBias                      then prefs.straightenBias               = 0.0       end
+  if not prefs.focusMaskQuality                    then prefs.focusMaskQuality             = FocusPointPrefs.focusMaskQualityStandard end
+  if not prefs.focusMaskSensitivity                then prefs.focusMaskSensitivity         = 5         end
+  if not prefs.focusMaskOpacity                    then prefs.focusMaskOpacity             = 65        end
+  if not prefs.focusMaskColor                      then prefs.focusMaskColor               = "green"   end
+  if not prefs.focusMaskShowFocusPoints            then prefs.focusMaskShowFocusPoints     = FocusPointPrefs.focusMaskShowFocusPoints end
+  if     prefs.focusMaskRetainDialogChanges == nil then prefs.focusMaskRetainDialogChanges = false     end
+  if not prefs.focusMaskRetainDialogChanges        then clearRetainedFocusMaskSettings(prefs) end
+  if     prefs.checkForUpdates           == nil    then prefs.checkForUpdates              = true      end
+  if     prefs.keyboardInput             == nil    then prefs.keyboardInput                = FocusPointPrefs.kbdInputRegular end
+  if     prefs.previewFallback           == nil    then prefs.previewFallback              = true      end
+  if not prefs.previewTimeout                      then prefs.previewTimeout               = 0.5       end
+  if     prefs.previewShowProgress       == nil    then prefs.previewShowProgress          = true      end
+  if not prefs.previewProgressDelay                then prefs.previewProgressDelay         = 0.5       end
 
   -- Check if the most recently used display for the plugin is still valid
   -- E.g. if a secondary display has been removed from the setup
@@ -291,7 +339,7 @@ function FocusPointPrefs.InitializePrefs(prefs)
   end
 
   -- Keep the established platform defaults: Preview on Windows and Direct on
-  -- macOS. Preview/Export preferences are validated after platform detection.
+  -- macOS. Preview/Mask preferences are validated after platform detection.
   if not prefs.displayMode or (Info.VERSION.major == 3) then
     if WIN_ENV then
       prefs.displayMode = FocusPointPrefs.displayModePreview
@@ -301,7 +349,7 @@ function FocusPointPrefs.InitializePrefs(prefs)
   end
 
   if prefs.displayMode ~= FocusPointPrefs.displayModePreview
-      and prefs.displayMode ~= FocusPointPrefs.displayModeExport
+      and prefs.displayMode ~= FocusPointPrefs.displayModeMask
       and prefs.displayMode ~= FocusPointPrefs.displayModeDirect then
     prefs.displayMode = FocusPointPrefs.displayModeDirect
   end
@@ -309,11 +357,11 @@ function FocusPointPrefs.InitializePrefs(prefs)
 end
 
 -- Called from the main Focus Point task after PlatformUtils has initialized.
--- Direct View is always valid; Preview and Export require bundled ImageMagick.
+-- Direct View is always valid; Preview and Mask require bundled ImageMagick.
 function FocusPointPrefs.NormalizeDisplayMode(prefs)
   if prefs.displayMode == FocusPointPrefs.displayModeDirect then return true end
   if prefs.displayMode ~= FocusPointPrefs.displayModePreview
-      and prefs.displayMode ~= FocusPointPrefs.displayModeExport then
+      and prefs.displayMode ~= FocusPointPrefs.displayModeMask then
     prefs.displayMode = FocusPointPrefs.displayModeDirect
     return false, "Unknown Display Mode; using Direct View."
   end
@@ -323,25 +371,29 @@ function FocusPointPrefs.NormalizeDisplayMode(prefs)
     -- Only the effective viewer mode changes. Keep the configured mode for retry.
     return false, reason or "ImageMagick is unavailable; using Direct View."
   end
+  if prefs.displayMode == FocusPointPrefs.displayModeMask then
+    local ready, reason = PlatformUtils.getFocusMaskAvailability()
+    if ready ~= true then return false, reason or "Focus Mask unavailable; using Direct View." end
+  end
   return true
 end
 
 --[[----------------------------------------------------------------------------
-  public float
-  getWinScalingFactor()
+  public number
+  getWindowsDisplayScale()
 
   Retrieves the Windows DPI scaling level registry key using the REG.EXE command:
   HKEY_CURRENT_USER\Control Panel\Desktop\WindowMetrics, AppliedDPI
   Returns the display scaling factor (100/scale_in_percent)
 ------------------------------------------------------------------------------]]
-local function getWinScalingFactor()
+local function getWindowsDisplayScale()
   local output = Utils.getTempFileName()
   local cmd = "reg.exe query \"HKEY_CURRENT_USER\\Control Panel\\Desktop\\WindowMetrics\" -v AppliedDPI >\"" .. output .. "\""
   local result
 
   -- Query registry value by calling REG.EXE
   local rc = LrTasks.execute(cmd)
-  Log.logDebug("System", "Retrieving DPI scaling level from Windosws registry using REG.EXE")
+  Log.logDebug("System", "Retrieving DPI scaling level from Windows registry using REG.EXE")
   Log.logDebug("System", "REG command: " .. cmd .. ", rc=" .. rc)
 
   -- Read redirected stdout from temp file and find the line that starts with "AppliedDPI"
@@ -378,28 +430,114 @@ local function getWinScalingFactor()
 end
 
 --[[----------------------------------------------------------------------------
+public number
+windowsFontScale ()
+
+Returns the scale factor for the currently selected font size in Preferences:
+
+Small:          1.0
+Medium:         1.0
+Large (150%):   1.5
+Large (200%):   2.0
+Large (250%):   2.5
+
+Reads the preferences file to get the current setting.
+Returns 1.0 if the file can't be read or doesn't contain the setting.
+------------------------------------------------------------------------------]]
+local function getWindowsFontScale()
+  FocusPointPrefs.uiFontSize = "scale100"
+
+  local path = LrPathUtils.child(
+    LrPathUtils.getStandardFilePath("appPrefs"),
+    "Lightroom Classic CC 7 Preferences.agprefs")
+
+  local success, contents = pcall(LrFileUtils.readFile, path)
+  if not success or type(contents) ~= "string" then
+    Log.logWarn("System",
+      "Unable to read Lightroom preferences file: " .. path ..
+      ", assuming 100% font scaling")
+    return 1
+  end
+
+  local scale = contents:match('AgPanel_baseFontSize%s*=%s*"([^"]*)"')
+  if not scale then
+    Log.logWarn("System",
+      "AgPanel_baseFontSize not found in Lightroom preferences, " ..
+      "assuming 100% font scaling")
+    return 1
+  end
+
+  FocusPointPrefs.uiFontSize = scale
+
+  local fontSize, factor
+
+  if scale == "medium" then
+    fontSize = "Small"
+    factor = 1
+
+  elseif scale == "large" then
+    fontSize = "Medium"
+    factor = 1
+
+  elseif scale:sub(1, 5) == "scale" then
+    local n = tonumber(scale:match("^scale(%d+)$"))
+    if not n or n < 100 then
+      Log.logWarn("System",
+        "Invalid AgPanel_baseFontSize value: " .. scale ..
+        ", assuming 100% font scaling")
+      return 1
+    end
+
+    fontSize = string.format("Large (%d%%)", n)
+    factor = n / 100
+
+  else
+    Log.logWarn("System",
+      "Unexpected AgPanel_baseFontSize value: " .. scale ..
+      ", assuming 100% font scaling")
+    return 1
+  end
+
+  FocusPointPrefs.uiFontSize = scale
+
+  Log.logInfo("System", string.format(
+    "Lightroom font size: %s (AgPanel_baseFontSize=%s, UI scale factor=%.2f)",
+    fontSize, scale, factor))
+
+  return factor
+end
+
+--[[----------------------------------------------------------------------------
   public void
   setDisplayScaleFactor()
 
-  Sets the displayScaleFactor to the value selected by the user in plugin settings.
-  If the 'Auto' option is selected, the Windows system value is retrieved and used.
+  Determines the Lightroom UI scale factor based on the configured font size
+  to compensate for font-dependent scaling of view dimensions on Windows.
+
+  Optionally applies legacy Windows display scaling compensation for older
+  Lightroom versions. Disabled by default since current Lightroom versions
+  handle display scaling internally.
+
+  Both scale factors default to 1.0 on macOS.
 ------------------------------------------------------------------------------]]
 function FocusPointPrefs.setDisplayScaleFactor()
-  local prefs = LrPrefs.prefsForPlugin( nil )
-  if WIN_ENV then
+  local prefs = LrPrefs.prefsForPlugin(nil)
+
+  FocusPointPrefs.uiScaleFactor =
+      WIN_ENV and getWindowsFontScale() or 1.0
+
+  displayScaleFactor = 1.0
+  if WIN_ENV and FocusPointPrefs.enableLegacyDisplayScaling then
     if prefs.screenScaling ~= 0 then
       displayScaleFactor = prefs.screenScaling
     else
-      displayScaleFactor = getWinScalingFactor()
+      displayScaleFactor = getWindowsDisplayScale()
     end
-  else
-    -- just to be safe, normally, this branch should never be executed
-    displayScaleFactor = 1.0
   end
 end
 
 --[[----------------------------------------------------------------------------
-  public float
+  public number
   getDisplayScaleFactor()
 
   Returns the current value of displayScaleFactor. In case of 'Auto' setting,
@@ -413,7 +551,7 @@ function FocusPointPrefs.getDisplayScaleFactor()
 end
 
 --[[----------------------------------------------------------------------------
-  public float
+  public number
   getPluginWindowSize()
 
   Returns the sizing factor for supported plugin window sizes XS..4XL
@@ -792,10 +930,14 @@ function FocusPointPrefs.genSectionsForBottomOfDialog( f, propertyTable )
       object = propertyTable,
     }
   end
-  local function imageMagickTooltipBinding()
+  local function imageMagickTooltipBinding(description)
     return bind {
       key = IMAGEMAGICK_UI_TOOLTIP_KEY,
       object = propertyTable,
+      transform = function(reason)
+        if reason and reason ~= "" then return reason end
+        return description or ""
+      end,
     }
   end
 
@@ -895,7 +1037,7 @@ function FocusPointPrefs.genSectionsForBottomOfDialog( f, propertyTable )
           value = bind("screenScaling"),
           width_in_chars = dropDownWidth,
           items = {
-            { title = "Auto", value = 0    },   -- for later use when floating dialog can automatically resize
+            { title = "Auto", value = 0    },
             { title = "100%", value = 1.0  },
             { title = "125%", value = 0.8  },
             { title = "150%", value = 0.67 },
@@ -910,31 +1052,6 @@ function FocusPointPrefs.genSectionsForBottomOfDialog( f, propertyTable )
         clickForHelp( urlHelpOnDisplayScaleFactor ),
       }
     end
-    local function pluginWindowSize()
-      return f:row {
-        bind_to_object = prefs,
-        spacing = f:control_spacing(),
-        f:popup_menu {
-          title = "pluginWindowSize",
-          value = bind("pluginWindowSize"),
-          width_in_chars = dropDownWidth,
-          items = (function()
-            local items = {}
-            for i, size in ipairs(WINDOW_SIZES) do
-              items[#items + 1] = {
-                title = size.name,
-                value = i,
-              }
-            end
-            return items
-          end)(),
-        },
-        f:static_text {
-            title = "Plugin window size"
-        },
-        clickForHelp( urlHelpOnPluginWindowSize ),
-      }
-    end
     local function displayModeSetting()
       return f:row {
         bind_to_object = prefs,
@@ -943,16 +1060,18 @@ function FocusPointPrefs.genSectionsForBottomOfDialog( f, propertyTable )
           title = "displayMode",
           value = bind("displayMode"),
           enabled = imageMagickAvailabilityBinding(),
-          tooltip = imageMagickTooltipBinding(),
+          tooltip = imageMagickTooltipBinding(
+            "Direct follows Lightroom edits. Preview uses a preview or JPEG export. " ..
+            "Mask combines focus markers with sharp detail highlighted at Standard resolution."),
           width_in_chars = dropDownWidth,
           items = {
-            { title = "Preview Image (Fast)",    value = FocusPointPrefs.displayModePreview  },
-            { title = "Export Image (Reliable)", value = FocusPointPrefs.displayModeExport },
-            { title = "Direct View (Live)",      value = FocusPointPrefs.displayModeDirect    },
+            { title = "Direct View (Live)",      value = FocusPointPrefs.displayModeDirect },
+            { title = "Preview Image (Fast)",    value = FocusPointPrefs.displayModePreview },
+            { title = "Focus Mask (Integrated)", value = FocusPointPrefs.displayModeMask },
           },
         },
         f:static_text {
-          title = "Display mode. Determines how the Photo View image is obtained and displayed.",
+          title = "Display mode. Show the live photo, a preview, or a Focus Mask with focus point markers.",
         },
         clickForHelp( urlHelpOnDisplayMode ),
       }
@@ -960,7 +1079,7 @@ function FocusPointPrefs.genSectionsForBottomOfDialog( f, propertyTable )
     local function previewGenerationSettings()
       return f:column{
         enabled = imageMagickAvailabilityBinding(),
-        tooltip = imageMagickTooltipBinding(),
+        tooltip = imageMagickTooltipBinding("With fallback enabled, set the timeout to zero to always export a JPEG."),
         spacing = f:control_spacing(),
         f:row {
           bind_to_object = prefs,
@@ -977,7 +1096,7 @@ function FocusPointPrefs.genSectionsForBottomOfDialog( f, propertyTable )
           f:row {
             spacing = 0,
             f:static_text {
-              title = "Preview Image: Use Export Image if a preview is not available within"
+              title = "Preview Image: Export a JPEG if no preview is available within"
             },
             f:edit_field {
               value = bind("previewTimeout"),
@@ -1028,7 +1147,8 @@ function FocusPointPrefs.genSectionsForBottomOfDialog( f, propertyTable )
     end
     return {
       title = "Display",
-      displayScaleFactor(),
+      FocusPointPrefs.enableLegacyDisplayScaling
+        and displayScaleFactor() or LrView.kIgnoredView,
       windowSizeReference(),
       displayModeSetting(),
       previewGenerationSettings(),
@@ -1530,7 +1650,7 @@ function FocusPointPrefs.genSectionsForBottomOfDialog( f, propertyTable )
           }
         },
         f:static_text {
-          title = "Default Quality. Select the resolution used to generate the Focus Mask.\nHigher quality provides more detail but requires more processing.",
+          title = "Default Quality for the standalone dialog. The integrated mask always uses Standard.\nHigher quality provides more detail but requires more processing.",
         },
 --      f:spacer{fill_horizontal = 1},
 --      clickForHelp( urlHelpOnFocusMask ),
@@ -1570,19 +1690,12 @@ function FocusPointPrefs.genSectionsForBottomOfDialog( f, propertyTable )
           enabled = focusMaskAvailabilityBinding(),
           tooltip = focusMaskTooltipBinding(),
           width_in_chars = dropDownWidth,
-          items = {
-            { title = "Green",   value = "green"   },
-            { title = "Red",     value = "red"     },
-            { title = "Yellow",  value = "yellow"  },
-            { title = "Cyan",    value = "cyan"    },
-            { title = "Magenta", value = "magenta" },
-            { title = "White",   value = "white"   },
-          },
+          items = FocusPointPrefs.maskColorItems(),
         },
         f:row {
           spacing = 0,
           f:static_text {
-            title = "Default Color. Select the color used for the Focus Mask overlay."
+            title = "Default overlay color for both dialogs. Reset to Default restores this color."
           },
         },
       },
@@ -1618,7 +1731,7 @@ function FocusPointPrefs.genSectionsForBottomOfDialog( f, propertyTable )
         f:row {
           spacing = 0,
           f:static_text {
-            title = "Retain Dialog Changes. New windows use the last adjusted window’s Quality, Sensitivity, Color,\nOpacity and Show Focus Points settings. Turning this off clears the saved settings.",
+            title = "Retain Dialog Changes. New windows use the last adjusted window’s Quality, Sensitivity,\nOpacity and Show Focus Points settings. The shared overlay color is retained between viewer sessions.",
           },
         },
       },

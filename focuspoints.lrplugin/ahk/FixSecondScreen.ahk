@@ -24,11 +24,12 @@
 ; ==============================================================================
 ;
 ; Lightroom creates the floating dialog without giving keyboard focus to any
-; control. Sending one Right Arrow initializes the keyboard focus so that
-; keyboard shortcuts work immediately.
+; control, including after reactivation. Sending one Down Arrow initializes
+; the keyboard focus so that keyboard shortcuts work immediately.
 ; ------------------------------------------------------------------------------
 
 global g_LastInteractiveHwnd := 0
+global g_InteractiveWasActive := false
 
 ; Check every 50 ms for a newly created Interactive window.
 INTERACTIVE_POLL_INTERVAL_MS := 50
@@ -38,35 +39,48 @@ SetTimer WatchInteractiveWindow, INTERACTIVE_POLL_INTERVAL_MS
 
 WatchInteractiveWindow()
 {
-    global g_LastInteractiveHwnd
+    global g_LastInteractiveHwnd, g_InteractiveWasActive
 
     hwnd := WinExist("Focus Points Interactive")
 
-    ; Window closed -> reset
     if (!hwnd)
     {
         g_LastInteractiveHwnd := 0
+        g_InteractiveWasActive := false
         return
     }
 
-    ; Same window as before -> nothing to do
-    if (hwnd = g_LastInteractiveHwnd)
+    target := "ahk_id " hwnd
+    isNew := (hwnd != g_LastInteractiveHwnd)
+    isActive := !!WinActive(target)
+    isReactivated := (!isNew && isActive && !g_InteractiveWasActive)
+
+    g_LastInteractiveHwnd := hwnd
+    g_InteractiveWasActive := isActive
+
+    if (!isNew && !isReactivated)
         return
 
-    ; New Interactive window detected.
-    g_LastInteractiveHwnd := hwnd
+    if (isNew)
+    {
+        Sleep 25
+        if !WinExist(target)
+            return
+        WinActivate(target)
+    }
 
-    ; Give Lightroom time to finish creating it.
-    Sleep 25
+    if (isReactivated)
+    {
+        KeyWait "LButton"
+        Sleep 100
+    }
+    else
+        Sleep 25
 
-    ; Activate the dialog.
-    WinActivate("ahk_id " hwnd)
-
-    ; Small additional delay before sending the initialization key.
-    Sleep 25
-
-    ; Initialize keyboard focus.
-    Send "{Down}"
+    ; Never send the initialization key to another window.
+    g_InteractiveWasActive := !!WinActive(target)
+    if (g_InteractiveWasActive)
+        Send "{Down}"
 }
 
 ; ==============================================================================

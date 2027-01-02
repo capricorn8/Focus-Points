@@ -59,11 +59,11 @@ local getShotOrientation, getUserRotationAndMirroring, prepareRendering, createP
   1. Populate focus points table using prepareRendering().
   2. Overlay control of focus point information onto the image
      (use Lightroom overlapping views for Direct View, or a disk image and
-     ImageMagick for Preview Image and Export Image on supported platforms).
+     ImageMagick for Preview Image and Focus Mask on supported platforms).
 
   Returns container to be passed to the dialog as part of the view hierarchy.
 ------------------------------------------------------------------------------]]
-function DefaultPointRenderer.createPhotoView(photo, photoDisplayWidth, photoDisplayHeight, metadata)
+function DefaultPointRenderer.createPhotoView(photo, photoDisplayWidth, photoDisplayHeight, metadata, maskColor, maskRequest)
 
   local f = LrView.osFactory()
   local photoView, overlayViews, failure
@@ -85,34 +85,45 @@ function DefaultPointRenderer.createPhotoView(photo, photoDisplayWidth, photoDis
       fallback and (unavailableReason or "ImageMagick availability pending") or "none"))
   end
 
-  -- Preview and Export modes use Lightroom's disk-image acquisition followed
+  -- Preview and Mask modes use Lightroom's disk-image acquisition followed
   -- by the bundled ImageMagick renderer on both Windows and supported macOS.
   if useDiskImage then
 
     -- Create a temporary image file. The image is obtained either from Lightroom's preview system or
-    -- via Export fallback, then ImageMagick draws the focus point overlays onto that file.
-    local acquired, fileName, source, errorText = LrTasks.pcall(
-      MogrifyUtils.createDiskImage, photo, photoDisplayWidth, photoDisplayHeight)
-    if not acquired then errorText, fileName = tostring(fileName), nil end
-    DefaultPointRenderer.imageSource = source
-    if MAC_ENV then
-      Log.logDebug("DefaultPointRenderer", "Image source=" ..
-        tostring(FocusPointPrefs.displayModeName[DefaultPointRenderer.imageSource]) ..
-        (fileName and "" or ("; acquisition failed: " .. tostring(errorText))))
-    end
-
-    if fileName then
-      local called, rendered, result = LrTasks.pcall(MogrifyUtils.drawFocusPoints, photo, fpTable)
-      if not called or not rendered then
-        failure = called and result or { stage = "render", reason = tostring(rendered) }
+    -- via JPEG export (Preview fallback or Mask processing), then ImageMagick draws the focus point overlays onto that file.
+    local fileName
+    for attempt = 1, 2 do
+      local acquired, source, errorText
+      acquired, fileName, source, errorText = LrTasks.pcall(
+        MogrifyUtils.createDiskImage, photo, photoDisplayWidth, photoDisplayHeight, maskColor, maskRequest)
+      if not acquired then errorText, fileName = tostring(fileName), nil end
+      DefaultPointRenderer.imageSource = source
+      if MAC_ENV then
+        Log.logDebug("DefaultPointRenderer", "Image source=" ..
+          tostring(FocusPointPrefs.displayModeName[DefaultPointRenderer.imageSource]) ..
+          (fileName and "" or ("; acquisition failed: " .. tostring(errorText))))
       end
-    else
-      local available, reason = PlatformUtils.getImageMagickAvailability()
-      failure = { stage = "acquire", component = available == false, reason = reason or errorText }
+
+      if fileName then
+        local called, rendered, result = LrTasks.pcall(MogrifyUtils.drawFocusPoints, photo, fpTable)
+        if not called or not rendered then
+          failure = called and result or { stage = "render", reason = tostring(rendered) }
+        end
+      else
+        local available, reason = PlatformUtils.getImageMagickAvailability()
+        failure = { stage = "acquire", component = available == false, reason = reason or errorText }
+      end
+      if not (failure and maskRequest and maskRequest.borrowed and not maskRequest.stale
+          and attempt == 1 and maskRequest.current()) then break end
+      -- A damaged cached input must not force Direct fallback.
+      Log.logWarn("FB-007", "Cached render failed, retrying uncached")
+      LrTasks.pcall(MogrifyUtils.cleanup)
+      maskRequest, failure = nil, nil
     end
     if failure then
       local cleaned, cleanupError = LrTasks.pcall(MogrifyUtils.cleanup)
       if not cleaned then Log.logWarn("Mogrify", tostring(cleanupError)) end
+      if maskRequest and maskRequest.stale then return nil, markerSource end
     else
       if MAC_ENV then
         Log.logDebug("DefaultPointRenderer", string.format("SDK picture value=%s viewport=%sx%s",
@@ -120,8 +131,8 @@ function DefaultPointRenderer.createPhotoView(photo, photoDisplayWidth, photoDis
       end
       photoView = f:view {
         f:picture {
-          width = photoDisplayWidth,
-          height = photoDisplayHeight,
+--        width = photoDisplayWidth,
+--        height = photoDisplayHeight,
           value = fileName,
         },
       }
@@ -138,9 +149,9 @@ function DefaultPointRenderer.createPhotoView(photo, photoDisplayWidth, photoDis
       DefaultPointRenderer.imageSource = FocusPointPrefs.displayModeDirect
       -- create base view, i.e. only the image
       local imageView = f:catalog_photo {
-        width = photoDisplayWidth,
-        height = photoDisplayHeight,
-        photo = photo,
+        width  = photoDisplayWidth  / FocusPointPrefs.uiScaleFactor,
+        height = photoDisplayHeight / FocusPointPrefs.uiScaleFactor,
+        photo  = photo,
       }
 
       assert(imageView, "Lightroom could not construct the photo view")
@@ -291,7 +302,7 @@ end
 ------------------------------------------------------------------------------]]
 function DefaultPointRenderer.cleanup()
   LrTasks.yield()
-  -- Preview/Export images are temporary on both platforms. Direct View leaves
+  -- Preview/Mask images are temporary on both platforms. Direct View leaves
   -- no Mogrify image behind, so the cleanup helper safely handles an empty path.
   MogrifyUtils.cleanup()
 end
@@ -1041,8 +1052,8 @@ function createPointView(x, y, rotation, horizontalMirroring, iconFileTemplate, 
     f:picture {
       value = _PLUGIN:resourceId(fileName)
     },
-    margin_left = x - anchorX,
-    margin_top = y - anchorY,
+      margin_left = (x - anchorX) / FocusPointPrefs.uiScaleFactor,
+      margin_top  = (y - anchorY) / FocusPointPrefs.uiScaleFactor,
   }
 
   return view

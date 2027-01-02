@@ -59,8 +59,8 @@ local prefs   = LrPrefs.prefsForPlugin( nil )
 
 
 --[[----------------------------------------------------------------------------
-  public float
-  calculateStraightenAngle(float rollAngle)
+  public number
+  calculateStraightenAngle(number rollAngle)
 
   Calculate the roll angle compensation with respect to the nearest multiple of 90°.
   This is necessary because Lightroom translates roll angles of ±90° into
@@ -142,7 +142,7 @@ end
 
 --[[----------------------------------------------------------------------------
   public boolean
-  straightenImage(table photo, float angle, string text)
+  straightenImage(table photo, number angle, string text)
 
   Straightens the photo by applying the given angle.
   This action will be recorded as step 'text' in the History panel.

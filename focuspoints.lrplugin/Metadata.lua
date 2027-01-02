@@ -66,7 +66,7 @@ local function showMetadata()
     Log.initialize()
 
     -- Set scale factor for sizing of dialog window
-    if WIN_ENV then
+    if WIN_ENV and FocusPointPrefs.enableLegacyDisplayScaling then
       FocusPointPrefs.setDisplayScaleFactor()
       Log.logInfo("System", "Display scaling level " ..
               math.floor(100/FocusPointPrefs.getDisplayScaleFactor() + 0.5) .. "%")
@@ -82,7 +82,6 @@ local function showMetadata()
         context:addCleanupHandler(Log.close)
         local column1, column2, column3, column1Length, column2Length, column3Length, numLines
 
---      if debug then Debug.pauseIfAsked() end
 
         -- Read metadata from image file.
         local metadata, metadataFileName = ExifUtils.readMetadata(targetPhoto, true)

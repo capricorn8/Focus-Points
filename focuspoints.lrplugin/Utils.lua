@@ -263,7 +263,7 @@ end
 
 --[[----------------------------------------------------------------------------
   public boolean
-  floatsEqual(float a, b, epsilon)
+  floatsEqual(number a, b, epsilon)
 
   This checks whether two floating-point numbers are equal within a given tolerance.
   If a tolerance is not specified, the default is the second decimal place.

@@ -347,7 +347,7 @@ function PlatformUtils.disableImageMagick(reason)
   Log.logWarn('Platform', 'ImageMagick disabled until reload: ' .. reason)
 end
 
--- Preview Image and Export Image share this check. It deliberately has its
+-- Preview Image and Focus Mask share this check. It deliberately has its
 -- own component result/cache so missing ImageMagick never affects Focus Mask.
 -- Returns availability, explanation, and the bundled executable path.
 function PlatformUtils.getImageMagickAvailability()

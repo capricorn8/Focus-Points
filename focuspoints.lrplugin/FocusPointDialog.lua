@@ -72,7 +72,7 @@ end
 
 -- Pure sizing calculation. Focus Mask must never change the Viewer's preview panel.
 function FocusPointDialog.fitPhoto(w, h, screenW, screenH, fraction, scale, aspect)
-  local contentWidth = screenW * fraction * scale
+  local contentWidth  = screenW * fraction * scale
   local contentHeight = screenH * fraction * scale
   local panelWidth, panelHeight
 
@@ -137,13 +137,14 @@ end
 function FocusPointDialog.createDialog(photoView, infoView, kbdShortcutInput, windowSizeControl, displayModeSelector, photoWidth)
   local prefs = LrPrefs.prefsForPlugin( nil )
   local f = LrView.osFactory()
+  local uiFactor = FocusPointPrefs.uiScaleFactor
 
   -- Height of the explicit gap between each column's header row and its body.
   -- The column's default spacing is added above and below this spacer as well,
   -- so the visible gap is larger than 'dist'.
   local headerHeight = 24   -- at least as tall as the tallest header control
   local leftGap      = 8    -- gap below the left header
-  local rightGap     = 6    -- gap below the right header, tune by eye
+  local rightGap     = 8    -- gap below the right header, tune by eye
 
   return f:view {
     -- Main split: photo area on the left, information sidebar on the right
@@ -166,7 +167,7 @@ function FocusPointDialog.createDialog(photoView, infoView, kbdShortcutInput, wi
         },
 
         -- Fixed gap below the header
-        f:spacer { height = leftGap },
+        f:spacer { height = leftGap / FocusPointPrefs.uiScaleFactor },
 
         -- Flexible space above the photo row. Together with its counterpart
         -- below, it centres the photo vertically in the space under the header.
@@ -176,20 +177,22 @@ function FocusPointDialog.createDialog(photoView, infoView, kbdShortcutInput, wi
         f:row {
           -- Reserves the preview area width, so that the column does not shrink
           -- to the width of a narrow (portrait) photo
-          width = previewWidth,
-            -- Equal flexible spacers left and right centre the photo horizontally
-            f:spacer { fill_horizontal = 1 },
-            f:column {
-              -- Reserves the preview area height, so that wide (landscape) photos
-              -- do not make the dialog lower
-              height = previewHeight,
-              -- Equal flexible spacers above and below centre the photo
-              -- vertically within the preview area
-              f:spacer { fill_vertical = 1 },
-              photoView,
-              f:spacer { fill_vertical = 1 },
-            },
-            f:spacer { fill_horizontal = 1 },
+          -- respect LR UI scaling
+          width = previewWidth and previewWidth / uiFactor,
+          -- Equal flexible spacers left and right centre the photo horizontally
+          f:spacer { fill_horizontal = 1 },
+          f:column {
+            -- Reserves the preview area height, so that wide (landscape) photos
+            -- do not make the dialog lower
+            -- respect LR UI scaling
+            height = previewHeight and previewHeight / uiFactor,
+            -- Equal flexible spacers above and below centre the photo
+            -- vertically within the preview area
+            f:spacer { fill_vertical = 1 },
+            photoView,
+            f:spacer { fill_vertical = 1 },
+          },
+          f:spacer { fill_horizontal = 1 },
         },
 
         -- Flexible space below the photo row (counterpart of the one above)

@@ -265,6 +265,12 @@ local function addMake(key, value)
       text_color = LrColor("red")
     end
 
+    -- Truncate value string if it is too long and provide the full text in a tooltip
+    local prefs = LrPrefs.prefsForPlugin( nil )
+    if prefs.truncateLongText and Utf8.len(value) > prefs.truncateLimit then
+      value   = Utf8.sub(value, 1, prefs.truncateLimit-1) .. utfEllipsis
+    end
+
     return f:row {
       f:static_text {
         title = key,
